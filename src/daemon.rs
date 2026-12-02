@@ -21,6 +21,7 @@ use xh::render::{self, Frame};
 use xh::win::{self, wide};
 
 const WM_TRAY: u32 = WM_APP + 20;
+const TIP: &str = "Pinpoint (click: show/hide, double-click: open)";
 
 const HK_TOGGLE: i32 = 1;
 const HK_NEXT: i32 = 2;
@@ -218,7 +219,7 @@ impl App {
                 let _ = RegisterHotKey(ctl, HK_NUDGE + 4 + i as i32, MOD_SHIFT, vk.0 as u32);
             }
         }
-        self.set_tip("Crosshair: drag or use arrows (Shift = 10px), Enter to save, Esc to cancel");
+        self.set_tip("Pinpoint: drag it or use the arrow keys. Enter saves, Esc cancels.");
         self.refresh();
     }
 
@@ -254,7 +255,7 @@ impl App {
         }
         self.drag = false;
         DRAG.store(false, Ordering::Relaxed);
-        self.set_tip("Crosshair");
+        self.set_tip(TIP);
         self.refresh();
     }
 
@@ -418,7 +419,7 @@ unsafe fn show_menu(hwnd: HWND) {
     }
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
     add(ID_DRAG, "Move crosshair", false);
-    add(ID_SETTINGS, "Settings", false);
+    add(ID_SETTINGS, "Open Pinpoint", false);
     add(ID_AUTOSTART, "Start with Windows", win::autostart_enabled());
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
     add(ID_EXIT, "Exit", false);
@@ -532,7 +533,7 @@ unsafe extern "system" fn ctl_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRE
         }
         _ if m == TASKBAR_CREATED.load(Ordering::Relaxed) && m != 0 => {
             with_app(|a| {
-                let n = nid(a.ctl, a.icon, "Crosshair");
+                let n = nid(a.ctl, a.icon, TIP);
                 let _ = Shell_NotifyIconW(NIM_ADD, &n);
             });
             LRESULT(0)
@@ -544,8 +545,23 @@ unsafe extern "system" fn ctl_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRE
 pub fn run() {
     unsafe {
         if !win::single_instance(w!("Local\\XhCrosshairDaemon")) {
-            win::notify(win::MSG_SETTINGS);
-            return;
+            if win::old_version_running() {
+                // Crosshair 1.x is still running. Ask it to exit and take
+                // over, so starting Pinpoint never opens the old window.
+                win::notify(win::MSG_QUIT);
+                for _ in 0..40 {
+                    if win::ctl_hwnd().is_none() {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                if win::ctl_hwnd().is_some() {
+                    return;
+                }
+            } else {
+                win::notify(win::MSG_SETTINGS);
+                return;
+            }
         }
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         if let Ok(exe) = std::env::current_exe() {
@@ -562,7 +578,7 @@ pub fn run() {
         let Ok(ctl) = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             win::CTL_CLASS,
-            w!("Crosshair"),
+            w!("Pinpoint"),
             WS_OVERLAPPED,
             0,
             0,
@@ -611,7 +627,7 @@ pub fn run() {
             })
         });
 
-        let n = nid(ctl, icon, "Crosshair");
+        let n = nid(ctl, icon, TIP);
         let _ = Shell_NotifyIconW(NIM_ADD, &n);
 
         with_app(|a| {
@@ -626,13 +642,6 @@ pub fn run() {
         if !background && with_app(|a| a.cfg.open_settings_on_start).unwrap_or(false) {
             open_settings();
         }
-        // Older versions registered the startup entry without --background.
-        if win::autostart_enabled() {
-            if let Ok(exe) = std::env::current_exe() {
-                win::set_autostart(true, &exe);
-            }
-        }
-
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             let _ = TranslateMessage(&msg);

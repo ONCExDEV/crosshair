@@ -21,8 +21,9 @@ pub const MSG_RESUME_KEYS: u32 = WM_APP + 5;
 /// Ask the overlay to exit (used right before an update replaces the exe).
 pub const MSG_QUIT: u32 = WM_APP + 6;
 
+/// Kept from 1.x so an old version can still ask this one to quit.
 pub const CTL_CLASS: PCWSTR = w!("XhCtl");
-pub const SETTINGS_TITLE: PCWSTR = w!("Crosshair Settings");
+pub const SETTINGS_TITLE: PCWSTR = w!("Pinpoint");
 
 pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
@@ -130,7 +131,7 @@ pub fn running_apps() -> Vec<String> {
         .map(|(_, n)| n)
         .filter(|n| {
             let l = n.to_ascii_lowercase();
-            !l.starts_with("crosshair") && l != "explorer.exe" && l != "textinputhost.exe" && l != "applicationframehost.exe"
+            !l.starts_with("crosshair") && !l.starts_with("pinpoint") && l != "explorer.exe" && l != "textinputhost.exe" && l != "applicationframehost.exe"
         })
         .collect();
     names.sort_by_key(|n| n.to_ascii_lowercase());
@@ -155,6 +156,15 @@ pub fn ctl_hwnd() -> Option<HWND> {
         let _ = EnumWindows(Some(cb), LPARAM(&mut found as *mut _ as isize));
     }
     found
+}
+
+/// True when the running overlay is version 1.x (its control window was
+/// titled "Crosshair"; 2.x uses "Pinpoint").
+pub fn old_version_running() -> bool {
+    let Some(h) = ctl_hwnd() else { return false };
+    let mut buf = [0u16; 32];
+    let n = unsafe { GetWindowTextW(h, &mut buf) };
+    n > 0 && String::from_utf16_lossy(&buf[..n as usize]) == "Crosshair"
 }
 
 /// Post a message to the running daemon. Returns false if it is not running.
@@ -184,8 +194,13 @@ pub fn focus_settings() {
     }
 }
 
+// "Start with Windows" uses the standard per-user Run key. It is only ever
+// written when the user flips the switch; the app never rewrites it by itself
+// (1.x refreshed it on every start, which looks like a persistence trick).
 const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
-const RUN_VALUE: PCWSTR = w!("Crosshair");
+const RUN_VALUE: PCWSTR = w!("Pinpoint");
+/// The name 1.x used. Still honored, and removed when the user changes the switch.
+const RUN_VALUE_OLD: PCWSTR = w!("Crosshair");
 
 pub fn autostart_enabled() -> bool {
     unsafe {
@@ -193,18 +208,42 @@ pub fn autostart_enabled() -> bool {
         if RegOpenKeyExW(HKEY_CURRENT_USER, RUN_KEY, 0, KEY_READ, &mut key).is_err() {
             return false;
         }
-        let r = RegQueryValueExW(key, RUN_VALUE, None, None, None, None);
+        let found = [RUN_VALUE, RUN_VALUE_OLD].iter().any(|v| RegQueryValueExW(key, *v, None, None, None, None).is_ok());
         let _ = RegCloseKey(key);
-        r.is_ok()
+        found
+    }
+}
+
+/// The command "Start with Windows" runs, if it is on.
+pub fn autostart_command() -> Option<String> {
+    for v in [RUN_VALUE, RUN_VALUE_OLD] {
+        let mut buf = vec![0u16; 1024];
+        let mut len = (buf.len() * 2) as u32;
+        let r = unsafe { RegGetValueW(HKEY_CURRENT_USER, RUN_KEY, v, RRF_RT_REG_SZ, None, Some(buf.as_mut_ptr() as *mut _), Some(&mut len)) };
+        if r.is_ok() {
+            let n = (len as usize / 2).saturating_sub(1).min(buf.len());
+            return Some(String::from_utf16_lossy(&buf[..n]));
+        }
+    }
+    None
+}
+
+/// True when "Start with Windows" is on but starts another copy of the app
+/// (for example the old crosshair.exe after moving to Pinpoint.exe).
+pub fn autostart_points_elsewhere(exe: &Path) -> bool {
+    match autostart_command() {
+        Some(cmd) => !cmd.to_lowercase().contains(&exe.display().to_string().to_lowercase()),
+        None => false,
     }
 }
 
 pub fn set_autostart(on: bool, exe: &Path) {
     unsafe {
         let mut key = HKEY::default();
-        if RegOpenKeyExW(HKEY_CURRENT_USER, RUN_KEY, 0, KEY_SET_VALUE, &mut key).is_err() {
+        if RegOpenKeyExW(HKEY_CURRENT_USER, RUN_KEY, 0, KEY_SET_VALUE | KEY_QUERY_VALUE, &mut key).is_err() {
             return;
         }
+        let _ = RegDeleteValueW(key, RUN_VALUE_OLD);
         if on {
             // --background keeps the start with Windows quiet: tray only.
             let val = wide(&format!("\"{}\" --background", exe.display()));
@@ -214,5 +253,16 @@ pub fn set_autostart(on: bool, exe: &Path) {
             let _ = RegDeleteValueW(key, RUN_VALUE);
         }
         let _ = RegCloseKey(key);
+    }
+}
+
+/// Opens one of the app's own fixed https links in the default browser.
+pub fn open_url(url: &str) {
+    if !url.starts_with("https://github.com/") {
+        return;
+    }
+    let u = wide(url);
+    unsafe {
+        windows::Win32::UI::Shell::ShellExecuteW(None, w!("open"), PCWSTR(u.as_ptr()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
     }
 }

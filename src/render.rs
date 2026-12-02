@@ -175,42 +175,53 @@ fn draw(pm: &mut Pixmap, shape: &Shape, c: f32, color: [u8; 4], grow: f32) {
     }
 }
 
-fn shapes(p: &Profile, c: f32) -> Vec<Shape> {
+/// Every visible part with the color it is drawn in. The dot comes last so
+/// it sits on top of the lines.
+fn shapes(p: &Profile, c: f32) -> Vec<(Shape, [u8; 4])> {
     let id = Transform::identity();
+    let main = p.color;
     let mut v = Vec::new();
-    if p.cross && p.cross_len > 0 {
+    if p.cross && (p.cross_len > 0 || (p.cross_split && p.cross_len_v > 0)) {
         let len_v = if p.cross_split { p.cross_len_v } else { p.cross_len };
-        v.push(Shape::Rects {
-            rects: arms(c, p.cross_gap as f32, p.cross_len as f32, len_v as f32, p.cross_thick as f32, p.t_style),
-            tf: rotation_tf(p.rotation, c),
-            aa: p.rotation != 0.0,
-        });
+        v.push((
+            Shape::Rects {
+                rects: arms(c, p.cross_gap as f32, p.cross_len as f32, len_v as f32, p.cross_thick as f32, p.t_style),
+                tf: rotation_tf(p.rotation, c),
+                aa: p.rotation != 0.0,
+            },
+            main,
+        ));
     }
     if p.square {
-        v.push(Shape::Rects {
-            rects: square_rects(c, p.square_size, p.square_thick, p.square_filled),
-            tf: rotation_tf(p.square_rotation, c),
-            aa: p.square_rotation != 0.0,
-        });
-    }
-    if p.dot && !p.dot_round {
-        let lo = (p.dot_size / 2) as f32;
-        v.push(Shape::Rects { rects: vec![(c - lo, c - lo, p.dot_size as f32, p.dot_size as f32)], tf: id, aa: false });
-    }
-    if p.dot && p.dot_round {
-        v.push(Shape::Disc { r: p.dot_size as f32 / 2.0 });
+        v.push((
+            Shape::Rects {
+                rects: square_rects(c, p.square_size, p.square_thick, p.square_filled),
+                tf: rotation_tf(p.square_rotation, c),
+                aa: p.square_rotation != 0.0,
+            },
+            main,
+        ));
     }
     if p.circle {
-        v.push(Shape::Ring { r: p.circle_radius as f32, width: p.circle_thick as f32 });
+        v.push((Shape::Ring { r: p.circle_radius as f32, width: p.circle_thick as f32 }, main));
     }
     if p.brackets {
         if let Some(path) = brackets_path(c, p.brackets_size as f32, p.brackets_arm as f32, p.brackets_radius as f32) {
-            v.push(Shape::Stroked { path, width: p.brackets_thick as f32, tf: rotation_tf(p.brackets_rotation, c) });
+            v.push((Shape::Stroked { path, width: p.brackets_thick as f32, tf: rotation_tf(p.brackets_rotation, c) }, main));
         }
     }
     if p.chevron {
         if let Some(path) = chevron_path(c, p.chevron_size as f32, p.chevron_offset as f32, p.chevron_flip) {
-            v.push(Shape::Stroked { path, width: p.chevron_thick as f32, tf: id });
+            v.push((Shape::Stroked { path, width: p.chevron_thick as f32, tf: id }, main));
+        }
+    }
+    if p.dot {
+        let dot_color = if p.dot_own_color { p.dot_color } else { main };
+        if p.dot_round {
+            v.push((Shape::Disc { r: p.dot_size as f32 / 2.0 }, dot_color));
+        } else {
+            let lo = (p.dot_size / 2) as f32;
+            v.push((Shape::Rects { rects: vec![(c - lo, c - lo, p.dot_size as f32, p.dot_size as f32)], tf: id, aa: false }, dot_color));
         }
     }
     v
@@ -257,12 +268,12 @@ pub fn render(p: &Profile, hint: bool) -> Frame {
         let parts = shapes(p, c);
         // Outlines first so they sit underneath every shape.
         if p.outline && p.outline_thick > 0 {
-            for s in &parts {
+            for (s, _) in &parts {
                 draw(&mut layer, s, c, p.outline_color, p.outline_thick as f32);
             }
         }
-        for s in &parts {
-            draw(&mut layer, s, c, p.color, 0.0);
+        for (s, color) in &parts {
+            draw(&mut layer, s, c, *color, 0.0);
         }
     }
 
@@ -271,25 +282,117 @@ pub fn render(p: &Profile, hint: bool) -> Frame {
     Frame { w: size, h: size, rgba: base.take() }
 }
 
-/// 32x32-style tray icon as straight-alpha BGRA.
-pub fn tray_icon(size: u32) -> Vec<u8> {
+// ----------------------------------------------------------------------- logo
+
+/// Brand colors, shared with the settings window.
+pub const BRAND_ACCENT: [u8; 3] = [52, 228, 160];
+pub const BRAND_TILE_TOP: [u8; 3] = [36, 40, 54];
+pub const BRAND_TILE_BOTTOM: [u8; 3] = [14, 16, 22];
+
+/// The Pinpoint logo: a dark rounded tile with a white scope ring, four
+/// ticks and a mint center dot. Drawn in code so the exe icon, the tray icon
+/// and the window logo always match at every size.
+pub fn logo(size: u32) -> Pixmap {
     let mut pm = Pixmap::new(size, size).expect("pixmap");
     let s = size as f32;
+    let c = s / 2.0;
+    let id = Transform::identity();
+
+    // Tile: rounded square with a soft vertical gradient.
+    let r = s * 0.24;
     let mut pb = PathBuilder::new();
-    pb.push_circle(s / 2.0, s / 2.0, s / 2.0 - 0.5);
-    if let Some(path) = pb.finish() {
-        pm.fill_path(&path, &paint([24, 26, 31, 255], true), FillRule::Winding, Transform::identity(), None);
+    pb.move_to(r, 0.0);
+    pb.line_to(s - r, 0.0);
+    pb.quad_to(s, 0.0, s, r);
+    pb.line_to(s, s - r);
+    pb.quad_to(s, s, s - r, s);
+    pb.line_to(r, s);
+    pb.quad_to(0.0, s, 0.0, s - r);
+    pb.line_to(0.0, r);
+    pb.quad_to(0.0, 0.0, r, 0.0);
+    pb.close();
+    if let Some(tile) = pb.finish() {
+        let [a, b, cc] = BRAND_TILE_TOP;
+        let [d, e, f] = BRAND_TILE_BOTTOM;
+        let shader = LinearGradient::new(
+            Point::from_xy(0.0, 0.0),
+            Point::from_xy(0.0, s),
+            vec![GradientStop::new(0.0, Color::from_rgba8(a, b, cc, 255)), GradientStop::new(1.0, Color::from_rgba8(d, e, f, 255))],
+            SpreadMode::Pad,
+            id,
+        );
+        let mut paint = Paint::default();
+        paint.anti_alias = true;
+        if let Some(sh) = shader {
+            paint.shader = sh;
+        }
+        pm.fill_path(&tile, &paint, FillRule::Winding, id, None);
     }
-    let t = (s / 10.0).round().max(1.0);
-    let gap = s * 0.12;
-    let len = s * 0.26;
-    let c = (size / 2) as f32;
-    let rects = arms(c, gap, len, len, t, false);
-    draw(&mut pm, &Shape::Rects { rects, tf: Transform::identity(), aa: false }, c, [99, 102, 241, 255], 0.0);
+
+    let white = [242, 244, 248, 255];
+    let [ar, ag, ab] = BRAND_ACCENT;
+    let accent = [ar, ag, ab, 255];
+
+    // Very small icons only get the ring and the dot so they stay crisp.
+    let small = size <= 20;
+    let ring_r = s * if small { 0.29 } else { 0.27 };
+    let ring_w = (s * if small { 0.11 } else { 0.075 }).max(1.0);
+    let mut pb = PathBuilder::new();
+    pb.push_circle(c, c, ring_r);
+    if let Some(ring) = pb.finish() {
+        let stroke = Stroke { width: ring_w, ..Default::default() };
+        pm.stroke_path(&ring, &paint(white, true), &stroke, id, None);
+    }
+    if !small {
+        let t = (s * 0.075).max(1.0);
+        let (from, to) = (s * 0.14, s * 0.40);
+        let mut pb = PathBuilder::new();
+        for (dx, dy) in [(1.0_f32, 0.0_f32), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
+            pb.move_to(c + dx * from, c + dy * from);
+            pb.line_to(c + dx * to, c + dy * to);
+        }
+        if let Some(ticks) = pb.finish() {
+            let stroke = Stroke { width: t, line_cap: LineCap::Round, ..Default::default() };
+            pm.stroke_path(&ticks, &paint(white, true), &stroke, id, None);
+        }
+    }
+    let mut pb = PathBuilder::new();
+    pb.push_circle(c, c, s * if small { 0.11 } else { 0.085 });
+    if let Some(dot) = pb.finish() {
+        pm.fill_path(&dot, &paint(accent, true), FillRule::Winding, id, None);
+    }
+    pm
+}
+
+/// The logo as straight-alpha BGRA, for the tray icon.
+pub fn tray_icon(size: u32) -> Vec<u8> {
+    let pm = logo(size);
     let mut out = Vec::with_capacity((size * size * 4) as usize);
     for px in pm.pixels() {
         let d = px.demultiply();
         out.extend_from_slice(&[d.blue(), d.green(), d.red(), d.alpha()]);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dot_can_have_its_own_color() {
+        let p = Profile { cross: false, dot: true, dot_size: 4, outline: false, dot_own_color: true, dot_color: [255, 0, 0, 255], ..Profile::default() };
+        let f = render(&p, false);
+        let c = (f.h / 2 * f.w + f.w / 2) as usize * 4;
+        assert_eq!(&f.rgba[c..c + 4], &[255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn logo_renders_at_icon_sizes() {
+        for s in [16, 24, 32, 48, 256] {
+            let pm = logo(s);
+            let mid = pm.pixel(s / 2, s / 2).unwrap().demultiply();
+            assert_eq!((mid.red(), mid.green(), mid.blue()), (BRAND_ACCENT[0], BRAND_ACCENT[1], BRAND_ACCENT[2]));
+        }
+    }
 }

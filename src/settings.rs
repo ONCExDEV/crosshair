@@ -1,34 +1,75 @@
-//! Settings window. Runs only while open, so its RAM is released on close.
-//! Changes are saved to config.toml and the daemon is pinged to reload.
+//! The Pinpoint window. It runs as its own process only while it is open, so
+//! its memory is released when it closes. Every change is saved to the config
+//! file right away and the overlay is told to reload it.
+//!
+//! Layout: a sidebar with the on/off switch and "My crosshairs", and a main
+//! area with a live preview and four tabs (Shape, Color, Position, Games).
+//! Everything else lives under Settings.
 
-
+use std::collections::HashMap;
 use std::ops::RangeInclusive;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime};
 
-use eframe::egui::{self, vec2, Align, Align2, Color32, FontFamily, FontId, Layout, RichText, Stroke, TextStyle, Ui};
+use eframe::egui::{self, pos2, vec2, Align, Align2, Color32, FontFamily, FontId, Layout, Pos2, Rect, RichText, Sense, Stroke, TextStyle, Ui};
 use windows::core::w;
-use xh::config::{self, Config, Hotkey, Profile};
-use xh::update::{self, UpdateInfo};
-use xh::{render, win};
+use xh::config::{self, Config, Hotkey, Hotkeys, Profile};
+use xh::{render, update, win, APP_NAME};
 
-const ACCENT: Color32 = Color32::from_rgb(91, 91, 240);
-const BG: Color32 = Color32::from_rgb(17, 17, 20);
-const SIDE: Color32 = Color32::from_rgb(21, 21, 25);
-const CARD: Color32 = Color32::from_rgb(24, 24, 29);
-const INPUT: Color32 = Color32::from_rgb(14, 14, 17);
-const BORDER: Color32 = Color32::from_rgb(42, 42, 52);
-const TEXT: Color32 = Color32::from_rgb(236, 236, 241);
-const MUTED: Color32 = Color32::from_rgb(138, 138, 154);
-const SELECTED: Color32 = Color32::from_rgb(38, 38, 48);
+// ---------------------------------------------------------------------- theme
 
-const BGS: [(&str, Color32); 4] = [
-    ("Dark", Color32::from_rgb(20, 22, 26)),
-    ("Light", Color32::from_rgb(205, 210, 216)),
-    ("Green", Color32::from_rgb(45, 90, 61)),
-    ("Sky", Color32::from_rgb(91, 134, 176)),
+const ACCENT: Color32 = Color32::from_rgb(render::BRAND_ACCENT[0], render::BRAND_ACCENT[1], render::BRAND_ACCENT[2]);
+const ACCENT_SOFT: Color32 = Color32::from_rgb(20, 52, 42);
+const ON_ACCENT: Color32 = Color32::from_rgb(6, 26, 18);
+const BG: Color32 = Color32::from_rgb(15, 16, 20);
+const SIDE: Color32 = Color32::from_rgb(19, 20, 25);
+const CARD: Color32 = Color32::from_rgb(24, 25, 31);
+const CARD_HI: Color32 = Color32::from_rgb(31, 33, 41);
+const INPUT: Color32 = Color32::from_rgb(12, 13, 17);
+const BORDER: Color32 = Color32::from_rgb(38, 40, 50);
+const TEXT: Color32 = Color32::from_rgb(236, 238, 243);
+const SOFT_TEXT: Color32 = Color32::from_rgb(196, 200, 212);
+const MUTED: Color32 = Color32::from_rgb(136, 141, 158);
+const WARN: Color32 = Color32::from_rgb(255, 196, 92);
+const DANGER: Color32 = Color32::from_rgb(255, 128, 128);
+
+/// Colors offered as one-click swatches.
+const SWATCHES: [(&str, [u8; 3]); 9] = [
+    ("White", [255, 255, 255]),
+    ("Green", [0, 255, 102]),
+    ("Mint", [52, 228, 160]),
+    ("Cyan", [0, 229, 255]),
+    ("Yellow", [255, 214, 0]),
+    ("Orange", [255, 140, 0]),
+    ("Red", [255, 64, 64]),
+    ("Pink", [255, 0, 200]),
+    ("Purple", [150, 100, 255]),
 ];
+
+/// Preview backgrounds. `None` is the half light, half dark one.
+const BGS: [(&str, Option<Color32>); 5] = [
+    ("Dark", Some(Color32::from_rgb(22, 24, 28))),
+    ("Light", Some(Color32::from_rgb(214, 218, 224))),
+    ("Grass", Some(Color32::from_rgb(52, 92, 60))),
+    ("Sky", Some(Color32::from_rgb(96, 140, 184))),
+    ("Half light, half dark", None),
+];
+
+fn bold_family() -> FontFamily {
+    FontFamily::Name("bold".into())
+}
+
+fn bold(size: f32) -> FontId {
+    FontId::new(size, bold_family())
+}
+
+// ---------------------------------------------------------------------- state
+
+#[derive(PartialEq, Clone, Copy)]
+enum Page {
+    Crosshair,
+    Settings,
+}
 
 #[derive(PartialEq, Clone, Copy)]
 enum Tab {
@@ -36,29 +77,23 @@ enum Tab {
     Color,
     Position,
     Games,
-    Share,
 }
 
 #[derive(PartialEq, Clone, Copy)]
-enum Page {
-    Profile,
-    General,
+enum Modal {
+    None,
+    Gallery,
+    Welcome,
 }
 
-/// State of the update banner. Nothing is downloaded before the user presses Update.
 enum Upd {
     Idle,
-    Available(UpdateInfo),
-    Downloading(u64),
+    Checking,
+    Latest,
+    Available(String),
     Failed(String),
 }
 
-enum UpdMsg {
-    Checked(Result<Option<UpdateInfo>, String>),
-    Installed(Result<(), String>),
-}
-
-/// What the right-click menu of a profile can do.
 #[derive(Clone, Copy)]
 enum Act {
     Use,
@@ -70,11 +105,60 @@ enum Act {
     Delete,
 }
 
+#[derive(Clone, Copy)]
+enum History {
+    Undo,
+    Redo,
+}
+
+/// What undo/redo restores: the crosshair list and which one is in use.
+type Snapshot = (Vec<Profile>, usize);
+
+#[derive(Clone, Copy, PartialEq)]
+enum Part {
+    Cross,
+    Dot,
+    Circle,
+    Square,
+    Corners,
+    Chevron,
+    Image,
+}
+
+const PARTS: [Part; 7] = [Part::Cross, Part::Dot, Part::Circle, Part::Square, Part::Corners, Part::Chevron, Part::Image];
+
+impl Part {
+    fn label(self) -> &'static str {
+        match self {
+            Part::Cross => "Lines",
+            Part::Dot => "Dot",
+            Part::Circle => "Circle",
+            Part::Square => "Square",
+            Part::Corners => "Corners",
+            Part::Chevron => "Arrow",
+            Part::Image => "Image",
+        }
+    }
+
+    fn flag(self, p: &mut Profile) -> &mut bool {
+        match self {
+            Part::Cross => &mut p.cross,
+            Part::Dot => &mut p.dot,
+            Part::Circle => &mut p.circle,
+            Part::Square => &mut p.square,
+            Part::Corners => &mut p.brackets,
+            Part::Chevron => &mut p.chevron,
+            Part::Image => &mut p.use_image,
+        }
+    }
+}
+
 struct App {
     cfg: Config,
     sel: usize,
     page: Page,
     tab: Tab,
+    modal: Modal,
     dirty_since: Option<Instant>,
     last_mtime: Option<SystemTime>,
     last_poll: Instant,
@@ -82,25 +166,30 @@ struct App {
     autostart: bool,
 
     logo: egui::TextureHandle,
-    tex: Option<egui::TextureHandle>,
-    tex_key: String,
+    preview: Option<egui::TextureHandle>,
+    preview_key: String,
+    thumbs: HashMap<String, egui::TextureHandle>,
     bg: usize,
-    zoom: bool,
+    zoom: u32,
 
     running: Vec<String>,
     new_game: String,
-    import_text: String,
-    status: String,
+    code_text: String,
+    code_error: String,
     mons: Vec<win::MonitorInfo>,
-    /// Title of the hotkey row that is waiting for a key press.
+    /// Title of the shortcut row that is waiting for a key press.
     listening: Option<String>,
-    /// Put the cursor in the profile name field on the next frame.
     focus_name: bool,
     toast: Option<(String, Instant)>,
 
     upd: Upd,
-    upd_rx: Option<mpsc::Receiver<UpdMsg>>,
-    upd_progress: Arc<AtomicU64>,
+    upd_hidden: bool,
+    upd_rx: Option<mpsc::Receiver<Result<Option<String>, String>>>,
+
+    undo: Vec<Snapshot>,
+    redo: Vec<Snapshot>,
+    last_edit: Option<Instant>,
+    pending_history: Option<History>,
 }
 
 fn c32(c: [u8; 4]) -> Color32 {
@@ -111,8 +200,8 @@ fn from32(c: Color32) -> [u8; 4] {
     c.to_srgba_unmultiplied()
 }
 
-fn daemon_exe() -> std::path::PathBuf {
-    std::env::current_exe().unwrap_or_else(|_| "crosshair.exe".into())
+fn own_exe() -> std::path::PathBuf {
+    std::env::current_exe().unwrap_or_else(|_| "Pinpoint.exe".into())
 }
 
 fn arg(name: &str) -> Option<String> {
@@ -125,152 +214,114 @@ fn arg(name: &str) -> Option<String> {
     None
 }
 
+fn texture_options() -> egui::TextureOptions {
+    // Crisp pixels when zoomed in, smooth when a big crosshair is shrunk.
+    egui::TextureOptions { magnification: egui::TextureFilter::Nearest, minification: egui::TextureFilter::Linear, ..Default::default() }
+}
+
+fn frame_image(f: &render::Frame) -> egui::ColorImage {
+    egui::ColorImage::from_rgba_premultiplied([f.w as usize, f.h as usize], &f.rgba)
+}
+
 impl App {
     fn new(ctx: &egui::Context) -> Self {
-        let logo = tiny_skia::Pixmap::decode_png(include_bytes!("../docs/logo.png")).expect("logo");
+        let logo = render::logo(128);
         let img = egui::ColorImage::from_rgba_premultiplied([logo.width() as usize, logo.height() as usize], logo.data());
+        let cfg = Config::load();
+        let sel = cfg.active;
+        let welcome = !cfg.welcome_done;
         let mut app = Self {
-            cfg: Config::load(),
-            sel: 0,
-            page: Page::Profile,
+            cfg,
+            sel,
+            page: Page::Crosshair,
             tab: Tab::Shape,
+            modal: if welcome { Modal::Welcome } else { Modal::None },
             dirty_since: None,
             last_mtime: Config::mtime(),
             last_poll: Instant::now(),
             daemon_running: win::ctl_hwnd().is_some(),
             autostart: win::autostart_enabled(),
             logo: ctx.load_texture("logo", img, egui::TextureOptions::LINEAR),
-            tex: None,
-            tex_key: String::new(),
+            preview: None,
+            preview_key: String::new(),
+            thumbs: HashMap::new(),
             bg: 0,
-            zoom: false,
+            zoom: 2,
             running: win::running_apps(),
             new_game: String::new(),
-            import_text: String::new(),
-            status: String::new(),
+            code_text: String::new(),
+            code_error: String::new(),
             mons: win::monitors(),
             listening: None,
             focus_name: false,
             toast: None,
             upd: Upd::Idle,
+            upd_hidden: false,
             upd_rx: None,
-            upd_progress: Arc::new(AtomicU64::new(0)),
+            undo: Vec::new(),
+            redo: Vec::new(),
+            last_edit: None,
+            pending_history: None,
         };
-        // One quiet check when the window opens. Nothing is downloaded.
-        app.spawn_check(ctx);
-        // Optional flags, handy for screenshots: --page general --tab color --sel 2 --bg 2
-        if arg("--page").as_deref() == Some("general") {
-            app.page = Page::General;
+        if app.cfg.check_updates {
+            app.spawn_check(ctx);
+        }
+        // Optional flags, handy for screenshots:
+        // --page settings --tab color --sel 2 --bg 2 --modal gallery
+        if arg("--page").as_deref() == Some("settings") {
+            app.page = Page::Settings;
         }
         app.tab = match arg("--tab").as_deref() {
             Some("color") => Tab::Color,
             Some("position") => Tab::Position,
             Some("games") => Tab::Games,
-            Some("share") => Tab::Share,
             _ => Tab::Shape,
         };
+        match arg("--modal").as_deref() {
+            Some("gallery") => app.modal = Modal::Gallery,
+            Some("welcome") => app.modal = Modal::Welcome,
+            Some("none") => app.modal = Modal::None,
+            _ => {}
+        }
         if let Some(n) = arg("--sel").and_then(|s| s.parse::<usize>().ok()) {
             app.sel = n.min(app.cfg.profiles.len() - 1);
         }
-        app.zoom = arg("--zoom").is_some();
         if let Some(n) = arg("--bg").and_then(|s| s.parse::<usize>().ok()) {
             app.bg = n.min(BGS.len() - 1);
         }
         app
     }
 
+    fn toast(&mut self, text: impl Into<String>) {
+        self.toast = Some((text.into(), Instant::now()));
+    }
+
+    // ------------------------------------------------------------- updates
+
     fn spawn_check(&mut self, ctx: &egui::Context) {
         let (tx, rx) = mpsc::channel();
         self.upd_rx = Some(rx);
+        self.upd = Upd::Checking;
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(UpdMsg::Checked(update::check()));
-            ctx.request_repaint();
-        });
-    }
-
-    /// Download, verify and install. Only runs after the user pressed Update.
-    fn start_update(&mut self, info: UpdateInfo, ctx: &egui::Context) {
-        self.upd = Upd::Downloading(info.size);
-        self.upd_progress.store(0, Ordering::Relaxed);
-        let (tx, rx) = mpsc::channel();
-        self.upd_rx = Some(rx);
-        let progress = self.upd_progress.clone();
-        let ctx = ctx.clone();
-        std::thread::spawn(move || {
-            let result = match std::env::current_exe() {
-                Ok(exe) => {
-                    let file = update::download_target(&exe);
-                    let r = update::download(&info, &file, &progress).and_then(|_| update::replace(&file, &exe));
-                    if r.is_err() {
-                        update::clean_up(&exe);
-                    }
-                    r
-                }
-                Err(e) => Err(e.to_string()),
-            };
-            let _ = tx.send(UpdMsg::Installed(result));
+            let _ = tx.send(update::check());
             ctx.request_repaint();
         });
     }
 
     fn poll_update(&mut self) {
         let Some(rx) = &self.upd_rx else { return };
-        let msgs: Vec<UpdMsg> = rx.try_iter().collect();
-        for m in msgs {
-            match m {
-                // Offline or no release: stay quiet, the banner just stays hidden.
-                UpdMsg::Checked(Ok(Some(info))) => self.upd = Upd::Available(info),
-                UpdMsg::Checked(_) => {}
-                UpdMsg::Installed(Ok(())) => {
-                    if self.dirty_since.is_some() {
-                        self.commit();
-                    }
-                    if let Ok(exe) = std::env::current_exe() {
-                        update::restart(&exe);
-                    }
-                }
-                UpdMsg::Installed(Err(e)) => self.upd = Upd::Failed(e),
-            }
+        if let Ok(r) = rx.try_recv() {
+            self.upd = match r {
+                Ok(Some(v)) => Upd::Available(v),
+                Ok(None) => Upd::Latest,
+                Err(e) => Upd::Failed(e),
+            };
+            self.upd_rx = None;
         }
     }
 
-    fn update_banner(&mut self, ui: &mut Ui) {
-        let mut start: Option<UpdateInfo> = None;
-        let mut retry = false;
-        match &self.upd {
-            Upd::Idle => return,
-            Upd::Available(info) => {
-                let text = format!("Version {} is available (you have {}). Nothing is downloaded until you press Update.", info.version, update::show(update::current()));
-                info_banner(ui, &text, false, |ui| {
-                    if primary(ui, "Update") {
-                        start = Some(info.clone());
-                    }
-                });
-            }
-            Upd::Downloading(size) => {
-                let done = self.upd_progress.load(Ordering::Relaxed);
-                let pct = if *size > 0 { (done * 100 / size).min(100) } else { 0 };
-                info_banner(ui, &format!("Downloading the update... {pct}%"), false, |_| {});
-                ui.ctx().request_repaint_after(Duration::from_millis(150));
-            }
-            Upd::Failed(msg) => {
-                info_banner(ui, &format!("Update failed: {msg} Nothing was changed."), true, |ui| {
-                    if ui.button("Try again").clicked() {
-                        retry = true;
-                    }
-                });
-            }
-        }
-        ui.add_space(8.0);
-        if let Some(info) = start {
-            self.start_update(info, ui.ctx());
-        }
-        if retry {
-            self.upd = Upd::Idle;
-            self.spawn_check(ui.ctx());
-        }
-    }
+    // --------------------------------------------------------- saving, sync
 
     fn poll_external(&mut self) {
         if self.last_poll.elapsed() < Duration::from_millis(700) {
@@ -303,65 +354,106 @@ impl App {
             self.dirty_since = Some(Instant::now());
         }
         if let Some(t) = self.dirty_since {
-            if t.elapsed() >= Duration::from_millis(120) {
+            if t.elapsed() >= Duration::from_millis(100) {
                 self.commit();
             } else {
-                ctx.request_repaint_after(Duration::from_millis(130));
+                ctx.request_repaint_after(Duration::from_millis(110));
             }
         }
     }
 
-    fn update_texture(&mut self, ctx: &egui::Context) {
-        let p = &self.cfg.profiles[self.sel];
-        let key = toml::to_string(p).unwrap_or_default();
-        if key == self.tex_key && self.tex.is_some() {
+    // ---------------------------------------------------------- undo/redo
+
+    fn snapshot(&self) -> Snapshot {
+        (self.cfg.profiles.clone(), self.cfg.active)
+    }
+
+    /// Edits that follow each other quickly (dragging a slider) become one step.
+    fn record(&mut self, before: Snapshot) {
+        if before == self.snapshot() {
             return;
         }
-        let f = render::render(p, false);
-        let img = egui::ColorImage::from_rgba_premultiplied([f.w as usize, f.h as usize], &f.rgba);
-        match &mut self.tex {
-            Some(t) => t.set(img, egui::TextureOptions::NEAREST),
-            None => self.tex = Some(ctx.load_texture("preview", img, egui::TextureOptions::NEAREST)),
+        let new_step = self.last_edit.map(|t| t.elapsed() > Duration::from_millis(700)).unwrap_or(true);
+        if new_step {
+            self.undo.push(before);
+            if self.undo.len() > 100 {
+                self.undo.remove(0);
+            }
+            self.redo.clear();
         }
-        self.tex_key = key;
+        self.last_edit = Some(Instant::now());
     }
 
-    // ---------------------------------------------------------------- sidebar
-
-    fn nav_row(ui: &mut Ui, text: &str, selected: bool, dot: bool) -> egui::Response {
-        let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), egui::Sense::click());
-        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-        if selected {
-            ui.painter().rect_filled(rect, 8.0, SELECTED);
-        } else if resp.hovered() {
-            ui.painter().rect_filled(rect, 8.0, Color32::from_rgb(28, 28, 34));
-        }
-        let color = if selected { TEXT } else { Color32::from_rgb(190, 190, 204) };
-        ui.painter().text(rect.left_center() + vec2(12.0, 0.0), Align2::LEFT_CENTER, text, FontId::proportional(15.0), color);
-        if dot {
-            ui.painter().circle_filled(rect.right_center() - vec2(14.0, 0.0), 4.0, ACCENT);
-        }
-        resp
+    fn apply_history(&mut self, h: History) -> bool {
+        let (from, to) = match h {
+            History::Undo => (&mut self.undo, &mut self.redo),
+            History::Redo => (&mut self.redo, &mut self.undo),
+        };
+        let Some(s) = from.pop() else { return false };
+        to.push((self.cfg.profiles.clone(), self.cfg.active));
+        self.cfg.profiles = s.0;
+        self.cfg.active = s.1;
+        self.cfg.sanitize();
+        self.sel = self.sel.min(self.cfg.profiles.len() - 1);
+        self.last_edit = None;
+        true
     }
+
+    // ---------------------------------------------------------- textures
+
+    fn update_preview(&mut self, ctx: &egui::Context) {
+        let p = &self.cfg.profiles[self.sel];
+        let key = format!("{p:?}");
+        if key == self.preview_key && self.preview.is_some() {
+            return;
+        }
+        let img = frame_image(&render::render(p, false));
+        match &mut self.preview {
+            Some(t) => t.set(img, texture_options()),
+            None => self.preview = Some(ctx.load_texture("preview", img, texture_options())),
+        }
+        self.preview_key = key;
+    }
+
+    fn thumb(&mut self, ctx: &egui::Context, p: &Profile) -> (egui::TextureId, egui::Vec2) {
+        let mut q = p.clone();
+        q.name.clear();
+        q.games.clear();
+        let key = format!("{q:?}");
+        if self.thumbs.len() > 300 {
+            self.thumbs.clear();
+        }
+        let t = self.thumbs.entry(key).or_insert_with(|| ctx.load_texture("thumb", frame_image(&render::render(&q, false)), texture_options()));
+        (t.id(), t.size_vec2())
+    }
+
+    // ---------------------------------------------------------- actions
 
     fn add_profile(&mut self, p: Profile, changed: &mut bool) {
         self.cfg.profiles.push(p);
         self.sel = self.cfg.profiles.len() - 1;
-        self.page = Page::Profile;
+        self.cfg.active = self.sel;
+        self.page = Page::Crosshair;
         self.tab = Tab::Shape;
         *changed = true;
+    }
+
+    fn select(&mut self, i: usize, changed: &mut bool) {
+        self.sel = i;
+        self.page = Page::Crosshair;
+        if self.cfg.active != i {
+            self.cfg.active = i;
+            *changed = true;
+        }
     }
 
     fn apply_action(&mut self, i: usize, act: Act, ctx: &egui::Context, changed: &mut bool) {
         let n = self.cfg.profiles.len();
         match act {
-            Act::Use => {
-                self.cfg.active = i;
-                *changed = true;
-            }
+            Act::Use => self.select(i, changed),
             Act::Rename => {
                 self.sel = i;
-                self.page = Page::Profile;
+                self.page = Page::Crosshair;
                 self.focus_name = true;
             }
             Act::Duplicate => {
@@ -369,16 +461,14 @@ impl App {
                 p.name = format!("{} copy", p.name);
                 p.games.clear();
                 self.cfg.profiles.insert(i + 1, p);
-                if self.cfg.active > i {
-                    self.cfg.active += 1;
-                }
+                self.cfg.active = i + 1;
                 self.sel = i + 1;
-                self.page = Page::Profile;
+                self.page = Page::Crosshair;
                 *changed = true;
             }
             Act::Copy => {
                 ctx.copy_text(config::export_code(&self.cfg.profiles[i]));
-                self.toast = Some(("Share code copied".into(), Instant::now()));
+                self.toast("Share code copied. Your friend pastes it under + Add.");
             }
             Act::Up | Act::Down => {
                 let j = if matches!(act, Act::Up) { i.checked_sub(1) } else { (i + 1 < n).then_some(i + 1) };
@@ -392,346 +482,407 @@ impl App {
             }
             Act::Delete => {
                 if n > 1 {
-                    self.cfg.profiles.remove(i);
+                    let name = self.cfg.profiles.remove(i).name;
                     let last = self.cfg.profiles.len() - 1;
                     let fix = |x: usize| if x > i { x - 1 } else { x.min(last) };
                     self.cfg.active = fix(self.cfg.active);
                     self.sel = fix(self.sel);
                     *changed = true;
+                    self.toast(format!("Deleted \"{name}\". Changed your mind? Press Undo."));
                 }
             }
         }
     }
 
+    fn import_code(&mut self, changed: &mut bool) {
+        match config::import_any(&self.code_text) {
+            Some(p) => {
+                let name = p.name.clone();
+                self.add_profile(p, changed);
+                self.code_text.clear();
+                self.code_error.clear();
+                self.modal = Modal::None;
+                self.toast(format!("Added \"{name}\""));
+            }
+            None => self.code_error = "That code doesn't work. Paste a Pinpoint code (XH1:...) or a Valorant code (0;P;...).".into(),
+        }
+    }
+
+    // ---------------------------------------------------------- sidebar
+
     fn sidebar(&mut self, ui: &mut Ui, changed: &mut bool) {
         ui.horizontal(|ui| {
-            ui.add(egui::Image::new(&self.logo).fit_to_exact_size(vec2(28.0, 28.0)));
-            ui.label(RichText::new("Crosshair").size(18.0).strong().color(TEXT));
+            ui.add(egui::Image::new(&self.logo).fit_to_exact_size(vec2(30.0, 30.0)));
+            ui.add_space(2.0);
+            ui.label(RichText::new(APP_NAME).font(bold(19.0)).color(TEXT));
         });
+        ui.add_space(14.0);
+
+        // The one switch everybody needs.
+        let on = self.cfg.enabled;
+        egui::Frame::none()
+            .fill(if on { ACCENT_SOFT } else { CARD })
+            .stroke(Stroke::new(1.0_f32, if on { Color32::from_rgb(40, 110, 86) } else { BORDER }))
+            .rounding(12.0)
+            .inner_margin(egui::Margin::symmetric(12.0, 9.0))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        ui.label(RichText::new(if on { "Crosshair on" } else { "Crosshair off" }).font(bold(14.5)).color(TEXT));
+                        ui.label(RichText::new(hotkey_text(&self.cfg.hotkeys.toggle)).size(11.5).color(MUTED));
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if toggle(ui, &mut self.cfg.enabled) {
+                            *changed = true;
+                        }
+                    });
+                });
+            });
         ui.add_space(16.0);
 
-        // PROFILES  [+]
         ui.horizontal(|ui| {
-            ui.label(RichText::new("PROFILES").size(11.5).strong().color(MUTED));
+            ui.label(RichText::new("MY CROSSHAIRS").size(11.0).font(bold(11.0)).color(MUTED));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let plus = egui::Button::new(RichText::new("+").size(17.0).color(TEXT))
-                    .fill(Color32::from_rgb(34, 34, 42))
-                    .stroke(Stroke::NONE)
-                    .rounding(7.0)
-                    .min_size(vec2(28.0, 24.0));
-                let resp = egui::menu::menu_custom_button(ui, plus, |ui| {
-                    ui.set_min_width(190.0);
-                    if ui.button("Blank profile").clicked() {
-                        self.add_profile(Profile::default(), changed);
-                        ui.close_menu();
-                    }
-                    if ui.button("Import from a code").clicked() {
-                        self.page = Page::Profile;
-                        self.tab = Tab::Share;
-                        ui.close_menu();
-                    }
-                    ui.separator();
-                    ui.label(RichText::new("Start from a preset").size(12.5).color(MUTED));
-                    egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
-                        for p in config::presets() {
-                            if ui.button(&p.name).clicked() {
-                                self.add_profile(p, changed);
-                                ui.close_menu();
-                            }
-                        }
-                    });
-                });
-                resp.response.on_hover_text("New profile");
+                let b = egui::Button::new(RichText::new("+  Add").size(13.0).color(ON_ACCENT).strong()).fill(ACCENT).stroke(Stroke::NONE).rounding(8.0).min_size(vec2(0.0, 26.0));
+                if ui.add(b).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Add a crosshair from the gallery or a code").clicked() {
+                    self.modal = Modal::Gallery;
+                    self.code_error.clear();
+                }
             });
         });
-        ui.add_space(4.0);
+        ui.add_space(6.0);
 
+        let bottom_space = 74.0;
+        let list_h = (ui.available_height() - bottom_space).max(80.0);
         let mut action: Option<(usize, Act)> = None;
-        let n = self.cfg.profiles.len();
-        for i in 0..n {
-            let name = self.cfg.profiles[i].name.clone();
-            let selected = self.page == Page::Profile && self.sel == i;
-            let r = Self::nav_row(ui, &name, selected, self.cfg.active == i);
-            if r.clicked() || r.secondary_clicked() {
-                self.sel = i;
-                self.page = Page::Profile;
-            }
-            if r.double_clicked() {
-                action = Some((i, Act::Rename));
-            }
-            r.context_menu(|ui| {
-                ui.set_min_width(170.0);
-                let mut pick = |a: Act, ui: &mut Ui| {
-                    action = Some((i, a));
-                    ui.close_menu();
-                };
-                if ui.button("Use this profile").clicked() {
-                    pick(Act::Use, ui);
+        egui::ScrollArea::vertical().max_height(list_h).auto_shrink([false, true]).show(ui, |ui| {
+            let n = self.cfg.profiles.len();
+            for i in 0..n {
+                let p = self.cfg.profiles[i].clone();
+                let (tex, size) = self.thumb(ui.ctx(), &p);
+                let selected = self.page == Page::Crosshair && self.sel == i;
+                let in_use = self.cfg.active == i;
+                let r = profile_row(ui, &p.name, tex, size, selected, in_use);
+                if r.clicked() {
+                    action = Some((i, Act::Use));
                 }
-                if ui.button("Rename").clicked() {
-                    pick(Act::Rename, ui);
+                if r.double_clicked() {
+                    action = Some((i, Act::Rename));
                 }
-                if ui.button("Duplicate").clicked() {
-                    pick(Act::Duplicate, ui);
-                }
-                if ui.button("Copy share code").clicked() {
-                    pick(Act::Copy, ui);
-                }
-                ui.separator();
-                if ui.add_enabled(i > 0, egui::Button::new("Move up")).clicked() {
-                    pick(Act::Up, ui);
-                }
-                if ui.add_enabled(i + 1 < n, egui::Button::new("Move down")).clicked() {
-                    pick(Act::Down, ui);
-                }
-                ui.separator();
-                ui.add_enabled_ui(n > 1, |ui| {
-                    ui.menu_button(RichText::new("Delete").color(Color32::from_rgb(255, 140, 140)), |ui| {
-                        if ui.button("Yes, delete it").clicked() {
-                            pick(Act::Delete, ui);
-                        }
-                    });
+                r.context_menu(|ui| {
+                    if let Some(a) = action_menu(ui, i, n, true) {
+                        action = Some((i, a));
+                    }
                 });
-            });
-        }
+            }
+        });
         if let Some((i, a)) = action {
             let ctx = ui.ctx().clone();
             self.apply_action(i, a, &ctx, changed);
         }
 
-        ui.add_space(8.0);
-        ui.label(RichText::new("Right-click a profile for more").size(12.0).color(MUTED));
-
         ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
-            ui.label(RichText::new(format!("v{}", env!("CARGO_PKG_VERSION"))).size(12.0).color(MUTED));
-            ui.add_space(4.0);
-            if Self::nav_row(ui, "Settings", self.page == Page::General, false).clicked() {
-                self.page = Page::General;
-            }
-            if let Some((text, at)) = &self.toast {
-                if at.elapsed() < Duration::from_secs(2) {
-                    ui.add_space(6.0);
-                    ui.label(RichText::new(text).size(12.5).color(ACCENT));
-                    ui.ctx().request_repaint_after(Duration::from_millis(500));
-                }
+            ui.label(RichText::new(format!("Version {}", env!("CARGO_PKG_VERSION"))).size(11.5).color(MUTED));
+            ui.add_space(2.0);
+            if nav_row(ui, "Settings", self.page == Page::Settings).clicked() {
+                self.page = Page::Settings;
             }
         });
     }
 
-    // ---------------------------------------------------------------- profile
+    // ---------------------------------------------------------- crosshair page
 
     fn preview(&mut self, ui: &mut Ui) {
-        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 190.0), egui::Sense::hover());
+        self.update_preview(ui.ctx());
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 210.0), Sense::hover());
         let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 10.0, BGS[self.bg].1);
-        painter.rect_stroke(rect, 10.0, Stroke::new(1.0_f32, BORDER));
-        if let Some(t) = &self.tex {
-            let s = t.size_vec2() * if self.zoom { 2.0 } else { 1.0 };
-            let r = egui::Rect::from_center_size(rect.center(), s);
-            let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
-            painter.image(t.id(), r, uv, Color32::WHITE);
+        let r = 12.0;
+        match BGS[self.bg].1 {
+            Some(c) => {
+                painter.rect_filled(rect, r, c);
+            }
+            None => {
+                let (left, right) = rect.split_left_right_at_fraction(0.5);
+                painter.rect_filled(left, egui::Rounding { nw: r, sw: r, ne: 0.0, se: 0.0 }, BGS[1].1.unwrap_or(Color32::WHITE));
+                painter.rect_filled(right, egui::Rounding { nw: 0.0, sw: 0.0, ne: r, se: r }, BGS[0].1.unwrap_or(Color32::BLACK));
+            }
+        }
+        painter.rect_stroke(rect, r, Stroke::new(1.0_f32, BORDER));
+        if let Some(t) = &self.preview {
+            let s = t.size_vec2() * self.zoom as f32;
+            // Snap to whole pixels so the preview stays sharp.
+            let min = (rect.center() - s / 2.0).round();
+            let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+            painter.image(t.id(), Rect::from_min_size(min, s), uv, Color32::WHITE);
         }
 
-        // Small controls inside the preview: background dots and a zoom toggle.
-        let y = rect.bottom() - 16.0;
+        let light = matches!(self.bg, 1);
+        let chip_fill = if light { Color32::from_rgba_unmultiplied(30, 32, 40, 200) } else { Color32::from_rgba_unmultiplied(0, 0, 0, 140) };
+
+        // Background picker, bottom left.
+        let y = rect.bottom() - 18.0;
         for (i, (name, col)) in BGS.iter().enumerate() {
-            let c = egui::pos2(rect.left() + 18.0 + i as f32 * 22.0, y);
-            let hit = egui::Rect::from_center_size(c, vec2(20.0, 20.0));
-            let resp = ui.interact(hit, ui.id().with(("bg", i)), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(*name);
-            painter.circle_filled(c, 6.5, *col);
-            let ring = if self.bg == i { Stroke::new(2.0_f32, ACCENT) } else { Stroke::new(1.0_f32, Color32::from_rgb(90, 90, 105)) };
-            painter.circle_stroke(c, 8.5, ring);
+            let c = pos2(rect.left() + 20.0 + i as f32 * 24.0, y);
+            let hit = Rect::from_center_size(c, vec2(22.0, 22.0));
+            let resp = ui.interact(hit, ui.id().with(("bg", i)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(format!("Background: {name}"));
+            match col {
+                Some(col) => {
+                    painter.circle_filled(c, 7.0, *col);
+                }
+                None => {
+                    painter.circle_filled(c, 7.0, BGS[0].1.unwrap_or(Color32::BLACK));
+                    let half = Rect::from_min_max(pos2(c.x - 7.0, c.y - 7.0), pos2(c.x, c.y + 7.0));
+                    painter.with_clip_rect(half).circle_filled(c, 7.0, BGS[1].1.unwrap_or(Color32::WHITE));
+                }
+            }
+            let ring = if self.bg == i { Stroke::new(2.0_f32, ACCENT) } else { Stroke::new(1.0_f32, Color32::from_rgb(110, 114, 128)) };
+            painter.circle_stroke(c, 9.5, ring);
             if resp.clicked() {
                 self.bg = i;
             }
         }
-        let zr = egui::Rect::from_center_size(egui::pos2(rect.right() - 26.0, y), vec2(40.0, 22.0));
-        let zresp = ui.interact(zr, ui.id().with("zoom"), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Zoom the preview");
-        let light = self.bg == 1;
-        painter.rect_filled(zr, 6.0, if light { Color32::from_rgb(60, 60, 70) } else { Color32::from_rgba_unmultiplied(0, 0, 0, 130) });
-        painter.text(zr.center(), Align2::CENTER_CENTER, if self.zoom { "2x" } else { "1x" }, FontId::proportional(12.5), Color32::WHITE);
+
+        // Zoom, bottom right.
+        let zr = Rect::from_center_size(pos2(rect.right() - 34.0, y), vec2(52.0, 24.0));
+        let tip = "Zoom in to see every pixel. 1x is the real size on your screen.";
+        let zresp = ui.interact(zr, ui.id().with("zoom"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip);
+        painter.rect_filled(zr, 7.0, chip_fill);
+        painter.text(zr.center(), Align2::CENTER_CENTER, format!("{}x zoom", self.zoom), FontId::proportional(12.0), Color32::WHITE);
         if zresp.clicked() {
-            self.zoom = !self.zoom;
+            self.zoom = match self.zoom {
+                1 => 2,
+                2 => 4,
+                _ => 1,
+            };
         }
     }
 
-    fn profile_page(&mut self, ui: &mut Ui, changed: &mut bool) {
-        self.update_texture(ui.ctx());
+    fn crosshair_page(&mut self, ui: &mut Ui, changed: &mut bool) {
+        let n = self.cfg.profiles.len();
         let is_active = self.cfg.active == self.sel;
+        let mut action: Option<Act> = None;
         ui.horizontal(|ui| {
             let p = &mut self.cfg.profiles[self.sel];
-            let edit = egui::TextEdit::singleline(&mut p.name)
-                .font(FontId::proportional(24.0))
-                .frame(false)
-                .desired_width(320.0)
-                .hint_text("Profile name");
-            let resp = ui.add(edit);
+            let edit = egui::TextEdit::singleline(&mut p.name).font(bold(22.0)).frame(false).desired_width(300.0).hint_text("Name your crosshair");
+            let resp = ui.add(edit).on_hover_text("Click to rename");
             *changed |= resp.changed();
             if self.focus_name {
                 resp.request_focus();
                 self.focus_name = false;
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let more = egui::Button::new(RichText::new("More").size(13.5)).min_size(vec2(0.0, 30.0));
+                egui::menu::menu_custom_button(ui, more, |ui| {
+                    if let Some(a) = action_menu(ui, self.sel, n, false) {
+                        action = Some(a);
+                    }
+                });
+                if icon_button(ui, "Redo", !self.redo.is_empty(), "Redo (Ctrl+Y)") {
+                    self.pending_history = Some(History::Redo);
+                }
+                if icon_button(ui, "Undo", !self.undo.is_empty(), "Undo (Ctrl+Z)") {
+                    self.pending_history = Some(History::Undo);
+                }
                 if is_active {
-                    pill(ui, "In use");
-                } else if primary(ui, "Use this profile") {
-                    self.cfg.active = self.sel;
-                    *changed = true;
+                    pill(ui, "On screen now");
+                } else if primary(ui, "Show this one") {
+                    action = Some(Act::Use);
                 }
             });
         });
+        if let Some(a) = action {
+            let ctx = ui.ctx().clone();
+            self.apply_action(self.sel, a, &ctx, changed);
+        }
         ui.add_space(8.0);
         self.preview(ui);
-        ui.add_space(10.0);
-        seg(ui, &mut self.tab, &[(Tab::Shape, "Shape"), (Tab::Color, "Color"), (Tab::Position, "Position"), (Tab::Games, "Games"), (Tab::Share, "Share")]);
-        ui.add_space(4.0);
+        ui.add_space(12.0);
+        seg(ui, &mut self.tab, &[(Tab::Shape, "Shape"), (Tab::Color, "Color"), (Tab::Position, "Position"), (Tab::Games, "Games")]);
+        ui.add_space(6.0);
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            ui.spacing_mut().slider_width = 190.0;
+            ui.spacing_mut().slider_width = 200.0;
             match self.tab {
                 Tab::Shape => self.tab_shape(ui, changed),
                 Tab::Color => self.tab_color(ui, changed),
                 Tab::Position => self.tab_position(ui, changed),
                 Tab::Games => self.tab_games(ui, changed),
-                Tab::Share => self.tab_share(ui, changed),
             }
-            ui.add_space(12.0);
+            ui.add_space(16.0);
         });
     }
 
     fn tab_shape(&mut self, ui: &mut Ui, changed: &mut bool) {
         let p = &mut self.cfg.profiles[self.sel];
-        ui.add_space(6.0);
-        group(ui, "Cross", "Four lines around the center", &mut p.cross, changed, |ui, ch| {
-            row(ui, "Length", "", |ui| *ch |= slider(ui, &mut p.cross_len, 0..=60, " px"));
-            row(ui, "Different vertical length", "Give the up and down lines their own length", |ui| *ch |= toggle(ui, &mut p.cross_split));
-            if p.cross_split {
-                row(ui, "Vertical length", "", |ui| *ch |= slider(ui, &mut p.cross_len_v, 0..=60, " px"));
-            }
-            row(ui, "Thickness", "", |ui| *ch |= slider(ui, &mut p.cross_thick, 1..=12, " px"));
-            row(ui, "Gap", "Space around the center", |ui| *ch |= slider(ui, &mut p.cross_gap, 0..=40, " px"));
-            row(ui, "Rotation", "45° makes an X", |ui| *ch |= slider(ui, &mut p.rotation, -180.0..=180.0, "°"));
-            row(ui, "T-style", "Hide the top line", |ui| *ch |= toggle(ui, &mut p.t_style));
-        });
-        ui.add_space(10.0);
-        group(ui, "Brackets", "Rounded corners around the center", &mut p.brackets, changed, |ui, ch| {
-            row(ui, "Size", "The area the corners frame", |ui| *ch |= slider(ui, &mut p.brackets_size, 4..=160, " px"));
-            row(ui, "Arm length", "", |ui| *ch |= slider(ui, &mut p.brackets_arm, 1..=60, " px"));
-            row(ui, "Thickness", "", |ui| *ch |= slider(ui, &mut p.brackets_thick, 1..=12, " px"));
-            row(ui, "Corner radius", "0 gives sharp corners", |ui| *ch |= slider(ui, &mut p.brackets_radius, 0..=30, " px"));
-            row(ui, "Rotation", "45° gives diagonal corners", |ui| *ch |= slider(ui, &mut p.brackets_rotation, -180.0..=180.0, "°"));
-        });
-        ui.add_space(10.0);
-        group(ui, "Dot", "A point in the center", &mut p.dot, changed, |ui, ch| {
-            row(ui, "Size", "", |ui| *ch |= slider(ui, &mut p.dot_size, 1..=20, " px"));
-            row(ui, "Round", "Off gives a square dot", |ui| *ch |= toggle(ui, &mut p.dot_round));
-        });
-        ui.add_space(10.0);
-        group(ui, "Circle", "A ring around the center", &mut p.circle, changed, |ui, ch| {
-            row(ui, "Radius", "", |ui| *ch |= slider(ui, &mut p.circle_radius, 2..=120, " px"));
-            row(ui, "Thickness", "", |ui| *ch |= slider(ui, &mut p.circle_thick, 1..=12, " px"));
-        });
-        ui.add_space(10.0);
-        group(ui, "Square", "A square frame around the center", &mut p.square, changed, |ui, ch| {
-            row(ui, "Size", "Side length", |ui| *ch |= slider(ui, &mut p.square_size, 2..=160, " px"));
-            row(ui, "Thickness", "", |ui| *ch |= slider(ui, &mut p.square_thick, 1..=12, " px"));
-            row(ui, "Rotation", "45° makes a diamond", |ui| *ch |= slider(ui, &mut p.square_rotation, -180.0..=180.0, "°"));
-            row(ui, "Filled", "Solid square instead of a frame", |ui| *ch |= toggle(ui, &mut p.square_filled));
-        });
-        ui.add_space(10.0);
-        group(ui, "Chevron", "A ^ below the center", &mut p.chevron, changed, |ui, ch| {
-            row(ui, "Size", "", |ui| *ch |= slider(ui, &mut p.chevron_size, 2..=40, " px"));
-            row(ui, "Thickness", "", |ui| *ch |= slider(ui, &mut p.chevron_thick, 1..=12, " px"));
-            row(ui, "Distance", "From the center", |ui| *ch |= slider(ui, &mut p.chevron_offset, 0..=80, " px"));
-            row(ui, "Flip", "Put it above the center, pointing down", |ui| *ch |= toggle(ui, &mut p.chevron_flip));
-        });
-        ui.add_space(10.0);
-        group(ui, "Custom image", "A PNG that replaces the shapes above", &mut p.use_image, changed, |ui, ch| {
-            row(ui, "File", "", |ui| {
-                if ui.button("Browse").clicked() {
-                    if let Some(f) = rfd::FileDialog::new().add_filter("PNG image", &["png"]).pick_file() {
-                        p.image_path = f.display().to_string();
-                        *ch = true;
-                    }
+        ui.add_space(4.0);
+        hint(ui, "Click the parts you want. You can combine as many as you like.");
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+            for part in PARTS {
+                let on = *part.flag(p);
+                if part_chip(ui, part, on).clicked() {
+                    let f = part.flag(p);
+                    *f = !*f;
+                    *changed = true;
                 }
-                *ch |= ui.add(egui::TextEdit::singleline(&mut p.image_path).desired_width(200.0).hint_text("C:\\path\\to\\image.png")).changed();
-            });
-            row(ui, "Scale", "", |ui| *ch |= slider(ui, &mut p.image_scale, 0.1..=4.0, "x"));
+            }
         });
+        ui.add_space(6.0);
+
+        if p.use_image {
+            part_card(ui, "Image", "Your own PNG. It replaces the other parts while it is on.", |ui| {
+                let file = if p.image_path.is_empty() { "No file chosen yet".to_string() } else { p.image_path.clone() };
+                row(ui, "Picture", &file, |ui| {
+                    if primary(ui, "Choose PNG...") {
+                        if let Some(f) = rfd::FileDialog::new().add_filter("PNG image", &["png"]).pick_file() {
+                            p.image_path = f.display().to_string();
+                            *changed = true;
+                        }
+                    }
+                });
+                row(ui, "Size", "", |ui| *changed |= slider(ui, &mut p.image_scale, 0.1..=4.0, "x"));
+            });
+            return;
+        }
+        if !(p.cross || p.dot || p.circle || p.square || p.brackets || p.chevron) {
+            ui.add_space(6.0);
+            ui.label(RichText::new("Nothing is selected, so the crosshair is invisible. Click a part above.").color(WARN));
+            return;
+        }
+        if p.cross {
+            part_card(ui, "Lines", "", |ui| {
+                row(ui, "Length", "", |ui| *changed |= slider(ui, &mut p.cross_len, 0..=60, " px"));
+                row(ui, "Thickness", "", |ui| *changed |= slider(ui, &mut p.cross_thick, 1..=12, " px"));
+                row(ui, "Gap", "Empty space in the middle", |ui| *changed |= slider(ui, &mut p.cross_gap, 0..=40, " px"));
+                row(ui, "Turn", "45° makes an X", |ui| *changed |= slider(ui, &mut p.rotation, -180.0..=180.0, "°"));
+                row(ui, "T shape", "Hide the top line", |ui| *changed |= toggle(ui, &mut p.t_style));
+                row(ui, "Taller up and down", "Give the up and down lines their own length", |ui| *changed |= toggle(ui, &mut p.cross_split));
+                if p.cross_split {
+                    row(ui, "Up and down length", "", |ui| *changed |= slider(ui, &mut p.cross_len_v, 0..=60, " px"));
+                }
+            });
+        }
+        if p.dot {
+            part_card(ui, "Dot", "", |ui| {
+                row(ui, "Size", "", |ui| *changed |= slider(ui, &mut p.dot_size, 1..=20, " px"));
+                row(ui, "Round", "Off gives a square dot", |ui| *changed |= toggle(ui, &mut p.dot_round));
+            });
+        }
+        if p.circle {
+            part_card(ui, "Circle", "", |ui| {
+                row(ui, "Size", "Distance from the middle", |ui| *changed |= slider(ui, &mut p.circle_radius, 2..=120, " px"));
+                row(ui, "Thickness", "", |ui| *changed |= slider(ui, &mut p.circle_thick, 1..=12, " px"));
+            });
+        }
+        if p.square {
+            part_card(ui, "Square", "", |ui| {
+                row(ui, "Size", "", |ui| *changed |= slider(ui, &mut p.square_size, 2..=160, " px"));
+                row(ui, "Thickness", "", |ui| *changed |= slider(ui, &mut p.square_thick, 1..=12, " px"));
+                row(ui, "Turn", "45° makes a diamond", |ui| *changed |= slider(ui, &mut p.square_rotation, -180.0..=180.0, "°"));
+                row(ui, "Filled", "A solid block instead of a frame", |ui| *changed |= toggle(ui, &mut p.square_filled));
+            });
+        }
+        if p.brackets {
+            part_card(ui, "Corners", "", |ui| {
+                row(ui, "Size", "", |ui| *changed |= slider(ui, &mut p.brackets_size, 4..=160, " px"));
+                row(ui, "Corner length", "", |ui| *changed |= slider(ui, &mut p.brackets_arm, 1..=60, " px"));
+                row(ui, "Thickness", "", |ui| *changed |= slider(ui, &mut p.brackets_thick, 1..=12, " px"));
+                row(ui, "Roundness", "0 gives sharp corners", |ui| *changed |= slider(ui, &mut p.brackets_radius, 0..=30, " px"));
+                row(ui, "Turn", "", |ui| *changed |= slider(ui, &mut p.brackets_rotation, -180.0..=180.0, "°"));
+            });
+        }
+        if p.chevron {
+            part_card(ui, "Arrow", "", |ui| {
+                row(ui, "Size", "", |ui| *changed |= slider(ui, &mut p.chevron_size, 2..=40, " px"));
+                row(ui, "Thickness", "", |ui| *changed |= slider(ui, &mut p.chevron_thick, 1..=12, " px"));
+                row(ui, "Distance", "From the middle", |ui| *changed |= slider(ui, &mut p.chevron_offset, 0..=80, " px"));
+                row(ui, "Above the middle", "Point it down from above", |ui| *changed |= toggle(ui, &mut p.chevron_flip));
+            });
+        }
     }
 
     fn tab_color(&mut self, ui: &mut Ui, changed: &mut bool) {
         let p = &mut self.cfg.profiles[self.sel];
-        ui.add_space(6.0);
-        card(ui, |ui| {
-            row(ui, "Color", "", |ui| {
-                let mut c = c32(p.color);
-                if egui::color_picker::color_edit_button_srgba(ui, &mut c, egui::color_picker::Alpha::OnlyBlend).changed() {
-                    p.color = from32(c);
+        ui.add_space(4.0);
+        part_card(ui, "Color", "", |ui| {
+            ui.add_space(6.0);
+            *changed |= swatch_row(ui, &mut p.color, &SWATCHES);
+            ui.add_space(4.0);
+            row(ui, "See-through", "100% is fully solid", |ui| {
+                let mut pct = (p.opacity * 100.0).round() as u32;
+                if slider(ui, &mut pct, 5..=100, " %") {
+                    p.opacity = pct as f32 / 100.0;
                     *changed = true;
                 }
-                for sw in [[255, 0, 200], [255, 255, 255], [255, 214, 0], [0, 229, 255], [255, 64, 64], [0, 255, 102]] {
-                    let (r, resp) = ui.allocate_exact_size(vec2(20.0, 20.0), egui::Sense::click());
-                    ui.painter().rect_filled(r, 10.0, Color32::from_rgb(sw[0], sw[1], sw[2]));
-                    ui.painter().rect_stroke(r, 10.0, Stroke::new(1.0_f32, BORDER));
-                    if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                        p.color = [sw[0], sw[1], sw[2], p.color[3]];
-                        *changed = true;
+            });
+        });
+        part_card_toggle(ui, "Outline", "A thin border that keeps it visible on any background", &mut p.outline, changed, |ui, ch| {
+            row(ui, "Thickness", "", |ui| *ch |= slider(ui, &mut p.outline_thick, 1..=6, " px"));
+            row(ui, "Color", "", |ui| {
+                *ch |= color_button(ui, &mut p.outline_color);
+                for (name, c) in [("White", [255, 255, 255]), ("Black", [0, 0, 0])] {
+                    if swatch(ui, Color32::from_rgb(c[0], c[1], c[2]), p.outline_color[..3] == c, 22.0).on_hover_text(name).clicked() {
+                        p.outline_color = [c[0], c[1], c[2], p.outline_color[3]];
+                        *ch = true;
                     }
                 }
             });
-            row(ui, "Opacity", "", |ui| *changed |= slider(ui, &mut p.opacity, 0.05..=1.0, ""));
         });
-        ui.add_space(10.0);
-        group(ui, "Outline", "A dark edge that keeps the crosshair visible", &mut p.outline, changed, |ui, ch| {
-            row(ui, "Thickness", "", |ui| *ch |= slider(ui, &mut p.outline_thick, 1..=6, " px"));
-            row(ui, "Color", "", |ui| {
-                let mut c = c32(p.outline_color);
-                if egui::color_picker::color_edit_button_srgba(ui, &mut c, egui::color_picker::Alpha::OnlyBlend).changed() {
-                    p.outline_color = from32(c);
-                    *ch = true;
-                }
+        if p.dot && !p.use_image {
+            part_card_toggle(ui, "Different dot color", "Make the dot stand out from the rest", &mut p.dot_own_color, changed, |ui, ch| {
+                ui.add_space(6.0);
+                *ch |= swatch_row(ui, &mut p.dot_color, &SWATCHES);
+                ui.add_space(6.0);
             });
-        });
+        }
     }
 
     fn tab_position(&mut self, ui: &mut Ui, changed: &mut bool) {
-        let mut pending_drag = false;
+        let mut start_move = false;
         let p = &mut self.cfg.profiles[self.sel];
-        ui.add_space(6.0);
-        card(ui, |ui| {
-            row(ui, "Monitor", "", |ui| {
-                let label = |i: usize, m: &win::MonitorInfo| {
-                    let name = if m.primary { "Primary".to_string() } else { format!("Monitor {}", i + 1) };
-                    format!("{name}  ({}x{})", m.w(), m.h())
-                };
-                let cur = self.mons.get(p.monitor as usize).map(|m| label(p.monitor as usize, m)).unwrap_or_else(|| "Primary".into());
-                egui::ComboBox::from_id_salt("monitor").selected_text(cur).show_ui(ui, |ui| {
-                    for (i, m) in self.mons.iter().enumerate() {
-                        *changed |= ui.selectable_value(&mut p.monitor, i as u32, label(i, m)).changed();
-                    }
+        ui.add_space(4.0);
+        part_card(ui, "Move it with your mouse", "", |ui| {
+            row(ui, "Drag it where you want", "Arrow keys move 1 pixel, Shift + arrows 10. Enter saves, Esc cancels.", |ui| {
+                if primary(ui, "Move crosshair") {
+                    start_move = true;
+                }
+            });
+        });
+        part_card(ui, "Exact position", "", |ui| {
+            if self.mons.len() > 1 {
+                row(ui, "Screen", "", |ui| {
+                    let label = |i: usize, m: &win::MonitorInfo| {
+                        let name = if m.primary { "Main screen".to_string() } else { format!("Screen {}", i + 1) };
+                        format!("{name}  ({}x{})", m.w(), m.h())
+                    };
+                    let cur = self.mons.get(p.monitor as usize).map(|m| label(p.monitor as usize, m)).unwrap_or_else(|| "Main screen".into());
+                    egui::ComboBox::from_id_salt("monitor").width(220.0).selected_text(cur).show_ui(ui, |ui| {
+                        for (i, m) in self.mons.iter().enumerate() {
+                            *changed |= ui.selectable_value(&mut p.monitor, i as u32, label(i, m)).changed();
+                        }
+                    });
                 });
+            }
+            row(ui, "Left / right", "Pixels from the middle of the screen. Negative is left.", |ui| {
+                *changed |= ui.add(egui::DragValue::new(&mut p.offset_x).speed(0.5).suffix(" px")).changed();
             });
-            row(ui, "Offset X", "Pixels from the center of the monitor", |ui| {
-                *changed |= ui.add(egui::DragValue::new(&mut p.offset_x).speed(1.0).suffix(" px")).changed();
+            row(ui, "Up / down", "Negative is up", |ui| {
+                *changed |= ui.add(egui::DragValue::new(&mut p.offset_y).speed(0.5).suffix(" px")).changed();
             });
-            row(ui, "Offset Y", "", |ui| {
-                *changed |= ui.add(egui::DragValue::new(&mut p.offset_y).speed(1.0).suffix(" px")).changed();
-            });
-            row(ui, "Center", "Reset to the exact middle of the screen", |ui| {
-                if ui.button("Center").clicked() {
+            row(ui, "Back to the middle", "Exactly in the center of the screen", |ui| {
+                let centered = p.offset_x == 0 && p.offset_y == 0;
+                if ui.add_enabled(!centered, egui::Button::new("Center it")).clicked() {
                     p.offset_x = 0;
                     p.offset_y = 0;
                     *changed = true;
                 }
             });
-            row(ui, "Place with mouse", "Drag it, or use the arrow keys (Shift = 10 px). Enter saves, Esc cancels.", |ui| {
-                if primary(ui, "Move") {
-                    pending_drag = true;
-                }
-            });
         });
-        if pending_drag {
-            // Make sure the daemon has the latest values before it starts.
+        if start_move {
+            // Make sure the overlay has this crosshair before moving it.
+            self.cfg.active = self.sel;
             self.dirty_since = Some(Instant::now() - Duration::from_secs(1));
             self.flush(false, ui.ctx());
             win::notify(win::MSG_DRAG);
@@ -739,14 +890,27 @@ impl App {
     }
 
     fn tab_games(&mut self, ui: &mut Ui, changed: &mut bool) {
+        ui.add_space(4.0);
+        hint(ui, "Pinpoint switches to this crosshair by itself when one of these games is in front. It only looks at the program name; the game itself is never touched.");
         ui.add_space(6.0);
-        ui.label(RichText::new("When one of these programs is in the foreground, this profile is used automatically. Only the program name is compared; the game itself is never touched.").color(MUTED).size(13.0));
-        ui.add_space(8.0);
+        if !self.cfg.auto_switch {
+            let mut turn_on = false;
+            banner(ui, false, "Switching per game is turned off, so this list is not used right now.", |ui| {
+                if primary(ui, "Turn on") {
+                    turn_on = true;
+                }
+            });
+            if turn_on {
+                self.cfg.auto_switch = true;
+                *changed = true;
+            }
+            ui.add_space(6.0);
+        }
         let p = &mut self.cfg.profiles[self.sel];
         let mut remove = None;
-        card(ui, |ui| {
+        part_card(ui, "Games for this crosshair", "", |ui| {
             if p.games.is_empty() {
-                row(ui, "No programs yet", "Add one below", |_| {});
+                row(ui, "No games yet", "Add one below", |_| {});
             }
             for (i, g) in p.games.iter().enumerate() {
                 row(ui, g, "", |ui| {
@@ -755,19 +919,16 @@ impl App {
                     }
                 });
             }
-            row(ui, "Add program", "For example game.exe", |ui| {
-                if ui.button("Add").clicked() && !self.new_game.trim().is_empty() {
-                    p.games.push(self.new_game.trim().to_string());
-                    self.new_game.clear();
-                    *changed = true;
-                }
-                ui.add(egui::TextEdit::singleline(&mut self.new_game).hint_text("game.exe").desired_width(160.0));
-            });
-            row(ui, "Running apps", "Pick one that is open right now", |ui| {
-                if ui.button("Refresh").clicked() {
+        });
+        part_card(ui, "Add a game", "", |ui| {
+            row(ui, "Pick an open program", "Start your game first, then pick it here", |ui| {
+                if ui.button("Refresh").on_hover_text("Update the list of open programs").clicked() {
                     self.running = win::running_apps();
                 }
-                egui::ComboBox::from_id_salt("running").selected_text("Choose").show_ui(ui, |ui| {
+                egui::ComboBox::from_id_salt("running").width(200.0).selected_text("Choose...").show_ui(ui, |ui| {
+                    if self.running.is_empty() {
+                        ui.label("No open programs found");
+                    }
                     for n in &self.running {
                         if ui.selectable_label(false, n).clicked() && !p.games.iter().any(|g| g.eq_ignore_ascii_case(n)) {
                             p.games.push(n.clone());
@@ -776,105 +937,336 @@ impl App {
                     }
                 });
             });
+            row(ui, "Or type the program name", "For example cs2.exe", |ui| {
+                let can_add = !self.new_game.trim().is_empty();
+                let add = ui.add_enabled(can_add, egui::Button::new("Add")).clicked();
+                let resp = ui.add(egui::TextEdit::singleline(&mut self.new_game).hint_text("game.exe").desired_width(170.0));
+                let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if (add || enter) && can_add {
+                    let mut name = self.new_game.trim().to_string();
+                    if !name.to_ascii_lowercase().ends_with(".exe") {
+                        name.push_str(".exe");
+                    }
+                    if !p.games.iter().any(|g| g.eq_ignore_ascii_case(&name)) {
+                        p.games.push(name);
+                        *changed = true;
+                    }
+                    self.new_game.clear();
+                }
+            });
         });
         if let Some(i) = remove {
             p.games.remove(i);
             *changed = true;
         }
-        if !self.cfg.auto_switch {
-            ui.add_space(8.0);
-            ui.colored_label(Color32::from_rgb(255, 180, 60), "Auto-switch is off in Settings, so this list is not used.");
-        }
-    }
-
-    fn tab_share(&mut self, ui: &mut Ui, changed: &mut bool) {
-        ui.add_space(6.0);
         card(ui, |ui| {
-            let code = config::export_code(&self.cfg.profiles[self.sel]);
-            row(ui, "Share this profile", "Send the code to a friend", |ui| {
-                if primary(ui, "Copy") {
-                    ui.ctx().copy_text(code.clone());
-                    self.status = "Copied to clipboard".into();
-                }
-                ui.add(egui::TextEdit::singleline(&mut code.clone()).desired_width(200.0));
-            });
-            row(ui, "Import a profile", "Paste a code that starts with XH1:", |ui| {
-                if ui.button("Import").clicked() {
-                    match config::import_code(&self.import_text) {
-                        Some(p) => {
-                            self.cfg.profiles.push(p);
-                            self.sel = self.cfg.profiles.len() - 1;
-                            self.import_text.clear();
-                            self.status = "Profile imported".into();
-                            *changed = true;
-                        }
-                        None => self.status = "That code is not valid".into(),
-                    }
-                }
-                ui.add(egui::TextEdit::singleline(&mut self.import_text).hint_text("XH1:...").desired_width(200.0));
-            });
+            row(ui, "Only show the crosshair in my games", "For all crosshairs. It hides on your desktop and in other apps.", |ui| *changed |= toggle(ui, &mut self.cfg.hide_outside_games));
         });
-        if !self.status.is_empty() {
-            ui.add_space(8.0);
-            ui.label(RichText::new(&self.status).color(ACCENT));
-        }
     }
 
-    // ---------------------------------------------------------------- general
+    // ---------------------------------------------------------- settings page
 
-    fn general_page(&mut self, ui: &mut Ui, changed: &mut bool) {
-        ui.label(RichText::new("Settings").size(24.0).color(TEXT));
+    fn settings_page(&mut self, ui: &mut Ui, changed: &mut bool) {
+        ui.label(RichText::new("Settings").font(bold(24.0)).color(TEXT));
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            caption(ui, "Behavior");
+            caption(ui, "Crosshair");
             card(ui, |ui| {
-                row(ui, "Show crosshair", "Turn the overlay on or off. Remembered after a restart.", |ui| *changed |= toggle(ui, &mut self.cfg.enabled));
-                row(ui, "Open settings when I start the app", "When you open the exe or a shortcut. Start with Windows always stays in the tray.", |ui| *changed |= toggle(ui, &mut self.cfg.open_settings_on_start));
-                row(ui, "Start with Windows", "Launches quietly in the tray", |ui| {
+                row(ui, "Show the crosshair", "Remembered after a restart", |ui| *changed |= toggle(ui, &mut self.cfg.enabled));
+                row(ui, "Keep it above the game", "Leave this on unless the crosshair flickers", |ui| *changed |= toggle(ui, &mut self.cfg.keep_on_top));
+            });
+
+            caption(ui, "Starting up");
+            card(ui, |ui| {
+                row(ui, "Start with Windows", "Starts quietly in the tray when you log in", |ui| {
                     if toggle(ui, &mut self.autostart) {
-                        win::set_autostart(self.autostart, &daemon_exe());
+                        win::set_autostart(self.autostart, &own_exe());
                     }
                 });
-                row(ui, "Switch profile per game", "Uses the Games list of each profile", |ui| *changed |= toggle(ui, &mut self.cfg.auto_switch));
-                row(ui, "Only show in listed games", "Hide the crosshair everywhere else", |ui| *changed |= toggle(ui, &mut self.cfg.hide_outside_games));
-                row(ui, "Keep above game windows", "Re-raises the overlay when the foreground changes", |ui| *changed |= toggle(ui, &mut self.cfg.keep_on_top));
+                row(ui, &format!("Open this window when I start {APP_NAME}"), "Starting with Windows always stays in the tray", |ui| *changed |= toggle(ui, &mut self.cfg.open_settings_on_start));
             });
 
-            caption(ui, "Hotkeys");
+            caption(ui, "Games");
+            card(ui, |ui| {
+                row(ui, "Switch crosshair per game", "Uses the Games tab of each crosshair", |ui| *changed |= toggle(ui, &mut self.cfg.auto_switch));
+                row(ui, "Only show in my games", "Hide the crosshair everywhere else", |ui| *changed |= toggle(ui, &mut self.cfg.hide_outside_games));
+            });
+
+            ui.add_space(14.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("SHORTCUTS").font(bold(11.0)).color(MUTED));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if self.cfg.hotkeys != Hotkeys::default() && ui.small_button("Reset to default").clicked() {
+                        self.cfg.hotkeys = Hotkeys::default();
+                        *changed = true;
+                    }
+                });
+            });
+            ui.add_space(2.0);
             let hk = &mut self.cfg.hotkeys;
             let listening = &mut self.listening;
             card(ui, |ui| {
-                hotkey_row(ui, "Show / hide", "Turn the crosshair on or off from anywhere", &mut hk.toggle, listening, changed);
-                hotkey_row(ui, "Next profile", "Cycle through your profiles", &mut hk.next, listening, changed);
+                hotkey_row(ui, "Show / hide", "Turn the crosshair on or off", &mut hk.toggle, listening, changed);
+                hotkey_row(ui, "Next crosshair", "Go through your crosshairs", &mut hk.next, listening, changed);
                 hotkey_row(ui, "Move crosshair", "Drag it, or use the arrow keys", &mut hk.drag, listening, changed);
-                hotkey_row(ui, "Open settings", "Open this window from anywhere", &mut hk.settings, listening, changed);
+                hotkey_row(ui, &format!("Open {APP_NAME}"), "Open this window from anywhere", &mut hk.settings, listening, changed);
             });
             if self.listening.is_some() {
                 ui.add_space(6.0);
-                ui.label(RichText::new("Press the new shortcut now. Esc cancels.").size(12.5).color(MUTED));
+                ui.label(RichText::new("Press the new shortcut now, for example Ctrl + Alt + F5. Esc cancels.").size(12.5).color(ACCENT));
             }
 
-            caption(ui, "Safety");
+            caption(ui, "Backup");
             card(ui, |ui| {
-                row(ui, "Only draws a window", "No injection, no game hooks, no memory reading, no screen capture.", |_| {});
-                row(ui, "Never touches other processes", "Game detection reads the foreground program name from the system process list.", |_| {});
-                row(ui, "Borderless or windowed only", "Exclusive fullscreen is not supported.", |_| {});
-                row(ui, "No guarantees", "Some games or platforms forbid overlays. Check the rules of each game.", |_| {});
+                row(ui, "Save a backup", "All your crosshairs in one file", |ui| {
+                    if ui.button("Save...").clicked() {
+                        if let Some(path) = rfd::FileDialog::new().set_file_name(format!("{APP_NAME} backup.toml")).add_filter("Pinpoint backup", &["toml"]).save_file() {
+                            match std::fs::write(&path, config::backup_text(&self.cfg.profiles)) {
+                                Ok(()) => self.toast(format!("Saved {} crosshairs", self.cfg.profiles.len())),
+                                Err(e) => self.toast(format!("Could not save the backup: {e}")),
+                            }
+                        }
+                    }
+                });
+                row(ui, "Load a backup", "Adds the crosshairs from a backup file to your list", |ui| {
+                    if ui.button("Load...").clicked() {
+                        if let Some(path) = rfd::FileDialog::new().add_filter("Pinpoint backup", &["toml"]).pick_file() {
+                            match std::fs::read_to_string(&path).ok().and_then(|t| config::read_backup(&t)) {
+                                Some(v) => {
+                                    let count = v.len();
+                                    self.cfg.profiles.extend(v);
+                                    *changed = true;
+                                    self.toast(format!("Added {count} crosshairs"));
+                                }
+                                None => self.toast("That file is not a Pinpoint backup"),
+                            }
+                        }
+                    }
+                });
+            });
+
+            caption(ui, "Updates");
+            let mut check_now = false;
+            card(ui, |ui| {
+                row(ui, "Check for updates", "Asks GitHub once when this window opens. Pinpoint never downloads or installs anything by itself.", |ui| *changed |= toggle(ui, &mut self.cfg.check_updates));
+                let status = match &self.upd {
+                    Upd::Idle => "Not checked yet".to_string(),
+                    Upd::Checking => "Checking...".to_string(),
+                    Upd::Latest => "You have the newest version".to_string(),
+                    Upd::Available(v) => format!("Version {v} is available"),
+                    Upd::Failed(e) => format!("Could not check: {e}"),
+                };
+                row(ui, &format!("{APP_NAME} {}", env!("CARGO_PKG_VERSION")), &status, |ui| {
+                    if let Upd::Available(_) = self.upd {
+                        if primary(ui, "Download") {
+                            win::open_url(update::RELEASES_PAGE);
+                        }
+                    } else if ui.add_enabled(!matches!(self.upd, Upd::Checking), egui::Button::new("Check now")).clicked() {
+                        check_now = true;
+                    }
+                });
+            });
+            if check_now {
+                self.spawn_check(ui.ctx());
+            }
+
+            caption(ui, "Safety and privacy");
+            card(ui, |ui| {
+                row(ui, "Only draws a window", "No injection, no game hooks, no memory reading, no screen capture, no keyboard or mouse hooks.", |_| {});
+                row(ui, "No data leaves your PC", "The only network call is the optional update check to GitHub.", |_| {});
+                row(ui, "Borderless or windowed games", "An overlay can't draw over exclusive fullscreen.", |_| {});
+                row(ui, "Check the rules of your game", "Some games or tournaments don't allow crosshair overlays.", |_| {});
             });
 
             caption(ui, "About");
+            let mut show_welcome = false;
             card(ui, |ui| {
-                row(ui, &format!("Crosshair {}", update::show(update::current())), "Checks GitHub once when this window opens. Installs only when you press Update.", |_| {});
-                row(ui, "Config folder", "Your profiles are stored here", |ui| {
+                row(ui, "Settings folder", "Where your crosshairs are stored", |ui| {
                     if ui.button("Open").clicked() {
                         let _ = std::process::Command::new("explorer").arg(config::dir()).spawn();
                     }
                 });
                 row(ui, "Source code", "Free and open source (MIT)", |ui| {
-                    ui.hyperlink_to("GitHub", "https://github.com/ONCExDEV/crosshair");
+                    if ui.button("GitHub").clicked() {
+                        win::open_url(update::PROJECT_PAGE);
+                    }
+                });
+                row(ui, "Quick tour", "Show the welcome screen again", |ui| {
+                    if ui.button("Show").clicked() {
+                        show_welcome = true;
+                    }
+                });
+            });
+            if show_welcome {
+                self.modal = Modal::Welcome;
+            }
+            ui.add_space(16.0);
+        });
+    }
+
+    // ---------------------------------------------------------- modals
+
+    fn gallery(&mut self, ctx: &egui::Context, changed: &mut bool) {
+        let mut close = false;
+        let mut add: Option<Profile> = None;
+        let mut import = false;
+        let presets = config::presets();
+        let thumbs: Vec<(egui::TextureId, egui::Vec2)> = presets.iter().map(|p| self.thumb(ctx, p)).collect();
+        close |= modal(ctx, "gallery", 680.0, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Add a crosshair").font(bold(22.0)).color(TEXT));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.button("Close").clicked() {
+                        close = true;
+                    }
+                });
+            });
+            ui.label(RichText::new("Pick one to start with. You can change everything afterwards.").color(MUTED));
+            ui.add_space(10.0);
+            egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(10.0, 10.0);
+                    if gallery_tile(ui, "Start empty", None).clicked() {
+                        add = Some(Profile { name: "My crosshair".into(), ..Profile::default() });
+                    }
+                    for (p, t) in presets.iter().zip(&thumbs) {
+                        if gallery_tile(ui, &p.name, Some(*t)).clicked() {
+                            add = Some(p.clone());
+                        }
+                    }
                 });
             });
             ui.add_space(12.0);
+            ui.separator();
+            ui.add_space(6.0);
+            ui.label(RichText::new("Got a code?").font(bold(15.0)).color(TEXT));
+            ui.label(RichText::new("Paste a Pinpoint share code or a Valorant crosshair code.").size(12.5).color(MUTED));
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                let resp = ui.add(egui::TextEdit::singleline(&mut self.code_text).hint_text("XH1:...  or  0;P;c;5;...").desired_width(500.0));
+                if resp.changed() {
+                    self.code_error.clear();
+                }
+                let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if (primary(ui, "Add") || enter) && !self.code_text.trim().is_empty() {
+                    import = true;
+                }
+            });
+            if !self.code_error.is_empty() {
+                ui.label(RichText::new(&self.code_error).size(12.5).color(DANGER));
+            }
         });
+        if let Some(p) = add {
+            let name = p.name.clone();
+            self.add_profile(p, changed);
+            self.modal = Modal::None;
+            self.toast(format!("Added \"{name}\""));
+        } else if import {
+            self.import_code(changed);
+        } else if close {
+            self.modal = Modal::None;
+        }
+    }
+
+    fn welcome(&mut self, ctx: &egui::Context, changed: &mut bool) {
+        let mut done = false;
+        let logo = self.logo.id();
+        let hk = self.cfg.hotkeys.clone();
+        done |= modal(ctx, "welcome", 520.0, |ui| {
+            ui.horizontal(|ui| {
+                ui.add(egui::Image::new((logo, vec2(48.0, 48.0))));
+                ui.vertical(|ui| {
+                    ui.label(RichText::new(format!("Welcome to {APP_NAME}")).font(bold(22.0)).color(TEXT));
+                    ui.label(RichText::new("Your crosshair is already in the middle of your screen.").color(MUTED));
+                });
+            });
+            ui.add_space(14.0);
+            for (n, text) in [
+                ("1", "Pick a crosshair on the left, or press + Add for more."),
+                ("2", "Change it with Shape, Color and Position. It updates live."),
+                (
+                    "3",
+                    "Close this window when you're done. Pinpoint keeps running in the tray (the ^ arrow at the bottom right of the taskbar).",
+                ),
+            ] {
+                ui.horizontal(|ui| {
+                    let (r, _) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::hover());
+                    ui.painter().circle_filled(r.center(), 12.0, ACCENT_SOFT);
+                    ui.painter().text(r.center(), Align2::CENTER_CENTER, n, bold(13.0), ACCENT);
+                    ui.add(egui::Label::new(RichText::new(text).color(SOFT_TEXT)).wrap());
+                });
+                ui.add_space(4.0);
+            }
+            ui.add_space(8.0);
+            ui.label(RichText::new("SHORTCUTS, FROM ANYWHERE").font(bold(11.0)).color(MUTED));
+            ui.add_space(2.0);
+            egui::Frame::none().fill(CARD).stroke(Stroke::new(1.0_f32, BORDER)).rounding(12.0).inner_margin(egui::Margin::symmetric(16.0, 10.0)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                egui::Grid::new("welcome_keys").num_columns(2).spacing(vec2(24.0, 8.0)).show(ui, |ui| {
+                    for (name, h) in [("Show / hide", &hk.toggle), ("Next crosshair", &hk.next), ("Move crosshair", &hk.drag), (&*format!("Open {APP_NAME}"), &hk.settings)] {
+                        ui.label(RichText::new(name).color(SOFT_TEXT));
+                        keycap(ui, &hotkey_text(h));
+                        ui.end_row();
+                    }
+                });
+            });
+            ui.add_space(8.0);
+            ui.label(RichText::new("Tip: run your game in Borderless or Windowed mode, otherwise the crosshair can't show on top.").size(12.5).color(MUTED));
+            ui.add_space(12.0);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if primary(ui, "Got it") {
+                    done = true;
+                }
+            });
+        });
+        if done {
+            self.modal = Modal::None;
+            if !self.cfg.welcome_done {
+                self.cfg.welcome_done = true;
+                *changed = true;
+            }
+        }
+    }
+
+    fn banners(&mut self, ui: &mut Ui) {
+        if let Upd::Available(v) = &self.upd {
+            if !self.upd_hidden {
+                let text = format!("{APP_NAME} {v} is out. You have {}.", env!("CARGO_PKG_VERSION"));
+                let mut later = false;
+                banner(ui, false, &text, |ui| {
+                    if ui.button("Later").clicked() {
+                        later = true;
+                    }
+                    if primary(ui, "Download") {
+                        win::open_url(update::RELEASES_PAGE);
+                    }
+                });
+                if later {
+                    self.upd_hidden = true;
+                }
+                ui.add_space(8.0);
+            }
+        }
+        if self.autostart && win::autostart_points_elsewhere(&own_exe()) {
+            let mut fix = false;
+            banner(ui, true, "\"Start with Windows\" still starts an older copy of the app.", |ui| {
+                if primary(ui, "Use this one") {
+                    fix = true;
+                }
+            });
+            if fix {
+                win::set_autostart(true, &own_exe());
+                self.toast("Start with Windows now starts this copy");
+            }
+            ui.add_space(8.0);
+        }
+        if !self.daemon_running {
+            banner(ui, true, "The crosshair isn't running, so nothing shows on your screen.", |ui| {
+                if primary(ui, "Start it") {
+                    let _ = std::process::Command::new(own_exe()).arg("--background").spawn();
+                }
+            });
+            ui.add_space(8.0);
+        }
     }
 }
 
@@ -882,15 +1274,19 @@ impl App {
 
 fn caption(ui: &mut Ui, text: &str) {
     ui.add_space(14.0);
-    ui.label(RichText::new(text.to_uppercase()).size(11.5).strong().color(MUTED));
+    ui.label(RichText::new(text.to_uppercase()).font(bold(11.0)).color(MUTED));
     ui.add_space(2.0);
+}
+
+fn hint(ui: &mut Ui, text: &str) {
+    ui.add(egui::Label::new(RichText::new(text).size(13.0).color(MUTED)).wrap());
 }
 
 fn card(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
     egui::Frame::none()
         .fill(CARD)
         .stroke(Stroke::new(1.0_f32, BORDER))
-        .rounding(10.0)
+        .rounding(12.0)
         .inner_margin(egui::Margin::symmetric(16.0, 4.0))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -899,41 +1295,69 @@ fn card(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
         });
 }
 
+/// A card with a bold title line, for one part of the crosshair.
+fn part_card(ui: &mut Ui, title: &str, sub: &str, add: impl FnOnce(&mut Ui)) {
+    ui.add_space(8.0);
+    card(ui, |ui| {
+        ui.add_space(10.0);
+        ui.label(RichText::new(title).font(bold(15.5)).color(TEXT));
+        if !sub.is_empty() {
+            ui.label(RichText::new(sub).size(12.5).color(MUTED));
+        }
+        ui.add_space(2.0);
+        add(ui);
+        ui.add_space(4.0);
+    });
+}
+
+/// A card whose title has an on/off switch. The body only shows while on.
+fn part_card_toggle(ui: &mut Ui, title: &str, sub: &str, on: &mut bool, changed: &mut bool, body: impl FnOnce(&mut Ui, &mut bool)) {
+    ui.add_space(8.0);
+    card(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.set_min_height(50.0);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 1.0;
+                ui.add_space(8.0);
+                ui.label(RichText::new(title).font(bold(15.5)).color(TEXT));
+                ui.label(RichText::new(sub).size(12.5).color(MUTED));
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| *changed |= toggle(ui, on));
+        });
+        if *on {
+            body(ui, changed);
+        }
+        ui.add_space(4.0);
+    });
+}
+
 /// A settings row: title and description on the left, controls on the right.
 /// Controls are added right to left.
 fn row(ui: &mut Ui, title: &str, sub: &str, add: impl FnOnce(&mut Ui)) {
     let id = egui::Id::new("row_first");
     let first = ui.data_mut(|d| d.get_temp::<bool>(id).unwrap_or(true));
     if !first {
-        ui.separator();
+        ui.add(egui::Separator::default().spacing(2.0));
     }
     ui.data_mut(|d| d.insert_temp(id, false));
     ui.horizontal(|ui| {
         ui.set_min_height(44.0);
-        ui.vertical(|ui| {
+        let text_w = (ui.available_width() * 0.5).max(160.0);
+        ui.allocate_ui_with_layout(vec2(text_w, 44.0), Layout::top_down(Align::Min), |ui| {
             ui.spacing_mut().item_spacing.y = 1.0;
-            ui.add_space(if sub.is_empty() { 11.0 } else { 3.0 });
-            ui.label(RichText::new(title).size(15.0).color(TEXT));
+            ui.add_space(if sub.is_empty() { 12.0 } else { 5.0 });
+            ui.label(RichText::new(title).size(14.5).color(TEXT));
             if !sub.is_empty() {
-                ui.label(RichText::new(sub).size(12.5).color(MUTED));
+                ui.add(egui::Label::new(RichText::new(sub).size(12.0).color(MUTED)).wrap());
             }
+            ui.add_space(4.0);
         });
         ui.with_layout(Layout::right_to_left(Align::Center), add);
     });
 }
 
-/// A card with a header toggle. The body rows only show while it is on.
-fn group(ui: &mut Ui, title: &str, sub: &str, on: &mut bool, ch: &mut bool, body: impl FnOnce(&mut Ui, &mut bool)) {
-    card(ui, |ui| {
-        row(ui, title, sub, |ui| *ch |= toggle(ui, on));
-        if *on {
-            body(ui, ch);
-        }
-    });
-}
-
 fn toggle(ui: &mut Ui, on: &mut bool) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(vec2(38.0, 22.0), egui::Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(vec2(42.0, 24.0), Sense::click());
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     let mut changed = false;
     if resp.clicked() {
@@ -941,10 +1365,10 @@ fn toggle(ui: &mut Ui, on: &mut bool) -> bool {
         changed = true;
     }
     let t = ui.ctx().animate_bool_responsive(resp.id, *on);
-    let track = Color32::from_rgb(58, 58, 70).lerp_to_gamma(ACCENT, t);
-    ui.painter().rect_filled(rect, 11.0, track);
-    let x = egui::lerp((rect.left() + 11.0)..=(rect.right() - 11.0), t);
-    ui.painter().circle_filled(egui::pos2(x, rect.center().y), 8.0, Color32::WHITE);
+    let track = Color32::from_rgb(56, 58, 70).lerp_to_gamma(ACCENT, t);
+    ui.painter().rect_filled(rect, 12.0, track);
+    let x = egui::lerp((rect.left() + 12.0)..=(rect.right() - 12.0), t);
+    ui.painter().circle_filled(pos2(x, rect.center().y), 9.0, if *on { ON_ACCENT } else { Color32::WHITE });
     changed
 }
 
@@ -953,19 +1377,15 @@ fn seg<T: PartialEq + Copy>(ui: &mut Ui, cur: &mut T, opts: &[(T, &str)]) -> boo
     egui::Frame::none()
         .fill(INPUT)
         .stroke(Stroke::new(1.0_f32, BORDER))
-        .rounding(8.0)
+        .rounding(10.0)
         .inner_margin(egui::Margin::same(3.0))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
                 for (v, label) in opts {
                     let sel = *cur == *v;
-                    let text = RichText::new(*label).color(if sel { TEXT } else { MUTED });
-                    let b = egui::Button::new(text)
-                        .fill(if sel { Color32::from_rgb(48, 48, 60) } else { Color32::TRANSPARENT })
-                        .stroke(Stroke::NONE)
-                        .rounding(6.0)
-                        .min_size(vec2(0.0, 24.0));
+                    let text = RichText::new(*label).font(bold(14.0)).color(if sel { TEXT } else { MUTED });
+                    let b = egui::Button::new(text).fill(if sel { CARD_HI } else { Color32::TRANSPARENT }).stroke(Stroke::NONE).rounding(8.0).min_size(vec2(96.0, 30.0));
                     if ui.add(b).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && !sel {
                         *cur = *v;
                         changed = true;
@@ -977,19 +1397,23 @@ fn seg<T: PartialEq + Copy>(ui: &mut Ui, cur: &mut T, opts: &[(T, &str)]) -> boo
 }
 
 fn primary(ui: &mut Ui, text: &str) -> bool {
-    let b = egui::Button::new(RichText::new(text).color(Color32::WHITE).strong()).fill(ACCENT).stroke(Stroke::NONE).min_size(vec2(0.0, 28.0));
+    let b = egui::Button::new(RichText::new(text).color(ON_ACCENT).font(bold(14.0))).fill(ACCENT).stroke(Stroke::NONE).rounding(8.0).min_size(vec2(0.0, 30.0));
     ui.add(b).on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
 }
 
-fn info_banner(ui: &mut Ui, text: &str, error: bool, add: impl FnOnce(&mut Ui)) {
-    let (fill, stroke, color) = if error {
-        (Color32::from_rgb(48, 24, 26), Color32::from_rgb(120, 50, 55), Color32::from_rgb(255, 160, 160))
+fn icon_button(ui: &mut Ui, text: &str, enabled: bool, tip: &str) -> bool {
+    let b = egui::Button::new(RichText::new(text).size(13.5)).min_size(vec2(0.0, 30.0));
+    ui.add_enabled(enabled, b).on_hover_text(tip).on_disabled_hover_text(tip).clicked()
+}
+
+fn banner(ui: &mut Ui, warn: bool, text: &str, add: impl FnOnce(&mut Ui)) {
+    let (fill, stroke, color) = if warn {
+        (Color32::from_rgb(46, 36, 16), Color32::from_rgb(112, 84, 30), WARN)
     } else {
-        (Color32::from_rgb(26, 28, 56), ACCENT, Color32::from_rgb(190, 192, 255))
+        (ACCENT_SOFT, Color32::from_rgb(40, 110, 86), Color32::from_rgb(170, 245, 214))
     };
-    egui::Frame::none().fill(fill).stroke(Stroke::new(1.0_f32, stroke)).rounding(8.0).inner_margin(egui::Margin::symmetric(12.0, 6.0)).show(ui, |ui| {
-        // The button goes first (right side) so the text wraps in what is left.
-        let size = vec2(ui.available_width(), 40.0);
+    egui::Frame::none().fill(fill).stroke(Stroke::new(1.0_f32, stroke)).rounding(10.0).inner_margin(egui::Margin::symmetric(12.0, 6.0)).show(ui, |ui| {
+        let size = vec2(ui.available_width(), 36.0);
         ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), |ui| {
             add(ui);
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
@@ -1000,24 +1424,262 @@ fn info_banner(ui: &mut Ui, text: &str, error: bool, add: impl FnOnce(&mut Ui)) 
 }
 
 fn pill(ui: &mut Ui, text: &str) {
-    egui::Frame::none()
-        .fill(Color32::from_rgb(28, 30, 60))
-        .stroke(Stroke::new(1.0_f32, ACCENT))
-        .rounding(14.0)
-        .inner_margin(egui::Margin::symmetric(12.0, 4.0))
-        .show(ui, |ui| {
-            ui.label(RichText::new(text).size(13.0).strong().color(Color32::from_rgb(160, 160, 255)));
+    egui::Frame::none().fill(ACCENT_SOFT).stroke(Stroke::new(1.0_f32, Color32::from_rgb(40, 110, 86))).rounding(15.0).inner_margin(egui::Margin::symmetric(12.0, 1.0)).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let (r, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
+            ui.painter().circle_filled(r.center(), 4.0, ACCENT);
+            ui.label(RichText::new(text).font(bold(13.0)).color(ACCENT));
         });
+    });
+}
+
+fn keycap(ui: &mut Ui, text: &str) {
+    egui::Frame::none().fill(INPUT).stroke(Stroke::new(1.0_f32, BORDER)).rounding(7.0).inner_margin(egui::Margin::symmetric(10.0, 2.0)).show(ui, |ui| {
+        ui.label(RichText::new(text).font(bold(13.0)).color(SOFT_TEXT));
+    });
 }
 
 fn slider<N: egui::emath::Numeric>(ui: &mut Ui, v: &mut N, range: RangeInclusive<N>, suffix: &str) -> bool {
     // Rows lay out right to left; keep the slider itself left to right so
     // the value box sits after the rail.
     let width = ui.spacing().slider_width + 96.0;
-    ui.allocate_ui_with_layout(vec2(width, 28.0), Layout::left_to_right(Align::Center), |ui| {
-        ui.add(egui::Slider::new(v, range).suffix(suffix).trailing_fill(true)).changed()
-    })
-    .inner
+    ui.allocate_ui_with_layout(vec2(width, 28.0), Layout::left_to_right(Align::Center), |ui| ui.add(egui::Slider::new(v, range).suffix(suffix).trailing_fill(true)).changed()).inner
+}
+
+fn swatch(ui: &mut Ui, c: Color32, selected: bool, size: f32) -> egui::Response {
+    let (r, resp) = ui.allocate_exact_size(vec2(size, size), Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let p = ui.painter();
+    p.circle_filled(r.center(), size / 2.0 - 2.0, c);
+    p.circle_stroke(r.center(), size / 2.0 - 2.0, Stroke::new(1.0_f32, Color32::from_rgb(70, 72, 84)));
+    if selected {
+        p.circle_stroke(r.center(), size / 2.0 + 1.0, Stroke::new(2.0_f32, TEXT));
+    } else if resp.hovered() {
+        p.circle_stroke(r.center(), size / 2.0 + 1.0, Stroke::new(1.0_f32, MUTED));
+    }
+    resp
+}
+
+/// One-click colors plus a "Custom" picker. Keeps the current alpha.
+fn swatch_row(ui: &mut Ui, color: &mut [u8; 4], colors: &[(&str, [u8; 3])]) -> bool {
+    let mut changed = false;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        for (name, c) in colors {
+            if swatch(ui, Color32::from_rgb(c[0], c[1], c[2]), color[..3] == c[..], 30.0).on_hover_text(*name).clicked() {
+                *color = [c[0], c[1], c[2], color[3]];
+                changed = true;
+            }
+        }
+        ui.add_space(6.0);
+        ui.label(RichText::new("Custom").size(13.0).color(MUTED));
+        changed |= color_button(ui, color);
+    });
+    changed
+}
+
+fn color_button(ui: &mut Ui, color: &mut [u8; 4]) -> bool {
+    let mut c = c32(*color);
+    let changed = egui::color_picker::color_edit_button_srgba(ui, &mut c, egui::color_picker::Alpha::Opaque).on_hover_text("Pick any color").changed();
+    if changed {
+        let n = from32(c);
+        *color = [n[0], n[1], n[2], color[3]];
+    }
+    changed
+}
+
+fn draw_part_icon(p: &egui::Painter, c: Pos2, part: Part, col: Color32) {
+    let s = Stroke::new(2.2_f32, col);
+    match part {
+        Part::Cross => {
+            for (dx, dy) in [(1.0_f32, 0.0_f32), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
+                p.line_segment([c + vec2(dx * 4.0, dy * 4.0), c + vec2(dx * 12.0, dy * 12.0)], s);
+            }
+        }
+        Part::Dot => {
+            p.circle_filled(c, 4.5, col);
+        }
+        Part::Circle => {
+            p.circle_stroke(c, 10.0, s);
+        }
+        Part::Square => {
+            p.rect_stroke(Rect::from_center_size(c, vec2(20.0, 20.0)), 2.0, s);
+        }
+        Part::Corners => {
+            let (h, a) = (11.0, 6.0);
+            for (sx, sy) in [(-1.0_f32, -1.0_f32), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+                let k = c + vec2(sx * h, sy * h);
+                p.line_segment([k, k + vec2(-sx * a, 0.0)], s);
+                p.line_segment([k, k + vec2(0.0, -sy * a)], s);
+            }
+        }
+        Part::Chevron => {
+            p.line_segment([c + vec2(-9.0, 6.0), c + vec2(0.0, -4.0)], s);
+            p.line_segment([c + vec2(0.0, -4.0), c + vec2(9.0, 6.0)], s);
+        }
+        Part::Image => {
+            let r = Rect::from_center_size(c, vec2(24.0, 18.0));
+            p.rect_stroke(r, 3.0, s);
+            p.circle_filled(r.left_top() + vec2(7.0, 6.0), 2.2, col);
+            p.line_segment([r.left_bottom() + vec2(3.0, -3.0), r.center() + vec2(0.0, 1.0)], s);
+            p.line_segment([r.center() + vec2(0.0, 1.0), r.right_bottom() + vec2(-3.0, -3.0)], s);
+        }
+    }
+}
+
+fn part_chip(ui: &mut Ui, part: Part, on: bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(82.0, 72.0), Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(if on { "Click to remove" } else { "Click to add" });
+    let painter = ui.painter();
+    let fill = if on { ACCENT_SOFT } else if resp.hovered() { CARD_HI } else { CARD };
+    let stroke = if on { Stroke::new(1.5_f32, ACCENT) } else { Stroke::new(1.0_f32, BORDER) };
+    painter.rect_filled(rect, 12.0, fill);
+    painter.rect_stroke(rect, 12.0, stroke);
+    draw_part_icon(painter, pos2(rect.center().x, rect.top() + 28.0), part, if on { ACCENT } else { SOFT_TEXT });
+    painter.text(pos2(rect.center().x, rect.bottom() - 14.0), Align2::CENTER_CENTER, part.label(), FontId::proportional(13.0), if on { TEXT } else { MUTED });
+    if on {
+        let c = rect.right_top() + vec2(-12.0, 12.0);
+        painter.circle_filled(c, 7.0, ACCENT);
+        let s = Stroke::new(1.6_f32, ON_ACCENT);
+        painter.line_segment([c + vec2(-3.2, 0.2), c + vec2(-0.8, 2.6)], s);
+        painter.line_segment([c + vec2(-0.8, 2.6), c + vec2(3.4, -2.4)], s);
+    }
+    resp
+}
+
+/// Draws a rendered crosshair centered in `rect`, scaled to fit.
+fn draw_thumb(painter: &egui::Painter, rect: Rect, tex: egui::TextureId, size: egui::Vec2) {
+    // Whole-pixel scales keep small crosshairs sharp. Everything that fits is
+    // shown at the same scale, so sizes can be compared at a glance.
+    let fit = rect.width().min(rect.height()) * 0.86;
+    let biggest = size.x.max(size.y).max(1.0);
+    let room = fit / biggest;
+    let scale = if room >= 2.0 && rect.height() > 50.0 { 2.0 } else if room >= 1.0 { 1.0 } else { room };
+    let s = size * scale;
+    let min = (rect.center() - s / 2.0).round();
+    painter.image(tex, Rect::from_min_size(min, s), Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+}
+
+fn profile_row(ui: &mut Ui, name: &str, tex: egui::TextureId, size: egui::Vec2, selected: bool, in_use: bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 48.0), Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let painter = ui.painter();
+    if selected {
+        painter.rect_filled(rect, 10.0, CARD_HI);
+    } else if resp.hovered() {
+        painter.rect_filled(rect, 10.0, Color32::from_rgb(26, 27, 34));
+    }
+    let tr = Rect::from_min_size(rect.left_top() + vec2(6.0, 6.0), vec2(36.0, 36.0));
+    painter.rect_filled(tr, 8.0, Color32::from_rgb(12, 13, 16));
+    draw_thumb(&painter.with_clip_rect(tr), tr, tex, size);
+    let x = tr.right() + 10.0;
+    let max_w = rect.right() - x - 8.0;
+    let galley = painter.layout_no_wrap(name.to_string(), FontId::proportional(14.5), if selected { TEXT } else { SOFT_TEXT });
+    let name_y = if in_use { rect.center().y - 8.0 } else { rect.center().y };
+    let clip = Rect::from_min_max(pos2(x, rect.top()), pos2(x + max_w, rect.bottom()));
+    painter.with_clip_rect(clip).galley(pos2(x, name_y - galley.size().y / 2.0), galley, TEXT);
+    if in_use {
+        painter.circle_filled(pos2(x + 3.5, rect.center().y + 10.0), 3.5, ACCENT);
+        painter.text(pos2(x + 11.0, rect.center().y + 10.0), Align2::LEFT_CENTER, "On screen", FontId::proportional(11.5), ACCENT);
+    }
+    resp
+}
+
+fn gallery_tile(ui: &mut Ui, name: &str, thumb: Option<(egui::TextureId, egui::Vec2)>) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(127.0, 112.0), Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let painter = ui.painter();
+    let hovered = resp.hovered();
+    painter.rect_filled(rect, 12.0, if hovered { CARD_HI } else { CARD });
+    painter.rect_stroke(rect, 12.0, Stroke::new(if hovered { 1.5_f32 } else { 1.0_f32 }, if hovered { ACCENT } else { BORDER }));
+    let tr = Rect::from_min_size(rect.left_top() + vec2(10.0, 10.0), vec2(rect.width() - 20.0, 66.0));
+    painter.rect_filled(tr, 8.0, Color32::from_rgb(12, 13, 16));
+    match thumb {
+        Some((tex, size)) => draw_thumb(&painter.with_clip_rect(tr), tr, tex, size),
+        None => {
+            let s = Stroke::new(2.0_f32, MUTED);
+            painter.line_segment([tr.center() - vec2(9.0, 0.0), tr.center() + vec2(9.0, 0.0)], s);
+            painter.line_segment([tr.center() - vec2(0.0, 9.0), tr.center() + vec2(0.0, 9.0)], s);
+        }
+    }
+    painter.text(pos2(rect.center().x, rect.bottom() - 17.0), Align2::CENTER_CENTER, name, FontId::proportional(13.0), if hovered { TEXT } else { SOFT_TEXT });
+    resp
+}
+
+fn nav_row(ui: &mut Ui, text: &str, selected: bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let painter = ui.painter();
+    if selected {
+        painter.rect_filled(rect, 10.0, CARD_HI);
+    } else if resp.hovered() {
+        painter.rect_filled(rect, 10.0, Color32::from_rgb(26, 27, 34));
+    }
+    // Small gear made of a ring and spokes.
+    let c = rect.left_center() + vec2(18.0, 0.0);
+    let col = if selected { TEXT } else { SOFT_TEXT };
+    for k in 0..8 {
+        let a = k as f32 * std::f32::consts::TAU / 8.0;
+        let d = vec2(a.cos(), a.sin());
+        painter.line_segment([c + d * 5.0, c + d * 8.0], Stroke::new(2.4_f32, col));
+    }
+    painter.circle_stroke(c, 5.0, Stroke::new(2.0_f32, col));
+    painter.text(rect.left_center() + vec2(36.0, 0.0), Align2::LEFT_CENTER, text, FontId::proportional(14.5), col);
+    resp
+}
+
+/// Actions for one crosshair, used by the right-click menu and the More button.
+fn action_menu(ui: &mut Ui, i: usize, n: usize, with_use: bool) -> Option<Act> {
+    ui.set_min_width(180.0);
+    let mut pick = None;
+    if with_use && ui.button("Show on screen").clicked() {
+        pick = Some(Act::Use);
+    }
+    if ui.button("Rename").clicked() {
+        pick = Some(Act::Rename);
+    }
+    if ui.button("Duplicate").clicked() {
+        pick = Some(Act::Duplicate);
+    }
+    if ui.button("Copy share code").on_hover_text("Send it to a friend").clicked() {
+        pick = Some(Act::Copy);
+    }
+    ui.separator();
+    if ui.add_enabled(i > 0, egui::Button::new("Move up")).clicked() {
+        pick = Some(Act::Up);
+    }
+    if ui.add_enabled(i + 1 < n, egui::Button::new("Move down")).clicked() {
+        pick = Some(Act::Down);
+    }
+    ui.separator();
+    if ui.add_enabled(n > 1, egui::Button::new(RichText::new("Delete").color(DANGER))).on_disabled_hover_text("You need at least one crosshair").clicked() {
+        pick = Some(Act::Delete);
+    }
+    if pick.is_some() {
+        ui.close_menu();
+    }
+    pick
+}
+
+/// A centered dialog over a dimmed window. Returns true when the user clicks
+/// outside it or presses Esc.
+fn modal(ctx: &egui::Context, id: &str, width: f32, add: impl FnOnce(&mut Ui)) -> bool {
+    let screen = ctx.screen_rect();
+    let mut close = false;
+    egui::Area::new(egui::Id::new((id, "dim"))).order(egui::Order::Middle).fixed_pos(screen.min).show(ctx, |ui| {
+        let resp = ui.allocate_rect(screen, Sense::click());
+        ui.painter().rect_filled(screen, 0.0, Color32::from_black_alpha(175));
+        close |= resp.clicked();
+    });
+    egui::Area::new(egui::Id::new(id)).order(egui::Order::Foreground).anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(ctx, |ui| {
+        egui::Frame::none().fill(Color32::from_rgb(22, 23, 29)).stroke(Stroke::new(1.0_f32, BORDER)).rounding(16.0).inner_margin(egui::Margin::same(22.0)).shadow(egui::epaint::Shadow { offset: vec2(0.0, 10.0), blur: 40.0, spread: 0.0, color: Color32::from_black_alpha(140) }).show(ui, |ui| {
+            ui.set_width(width);
+            add(ui);
+        });
+    });
+    close |= ctx.input(|i| i.key_pressed(egui::Key::Escape));
+    close
 }
 
 fn hotkey_text(h: &Hotkey) -> String {
@@ -1083,24 +1745,24 @@ fn capture_hotkey(ctx: &egui::Context) -> Option<Captured> {
     })
 }
 
-/// A hotkey row. Click the button, then press the new shortcut.
+/// A shortcut row. Click the button, then press the new shortcut.
 fn hotkey_row(ui: &mut Ui, title: &str, sub: &str, h: &mut Hotkey, listening: &mut Option<String>, changed: &mut bool) {
     let mine = listening.as_deref() == Some(title);
     row(ui, title, sub, |ui| {
-        let text = if mine { "Listening...".to_string() } else { hotkey_text(h) };
-        let b = egui::Button::new(RichText::new(text).strong().color(if mine { Color32::from_rgb(150, 160, 255) } else { TEXT }))
+        let text = if mine { "Press keys...".to_string() } else { hotkey_text(h) };
+        let b = egui::Button::new(RichText::new(text).font(bold(14.0)).color(if mine { ACCENT } else { TEXT }))
             .fill(INPUT)
             .stroke(Stroke::new(if mine { 2.0_f32 } else { 1.0_f32 }, if mine { ACCENT } else { BORDER }))
             .rounding(8.0)
-            .min_size(vec2(220.0, 34.0));
-        if ui.add(b).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+            .min_size(vec2(210.0, 34.0));
+        if ui.add(b).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Click, then press the new shortcut").clicked() {
             if mine {
                 *listening = None;
                 win::notify(win::MSG_RESUME_KEYS);
             } else {
                 if listening.is_none() {
-                    // Release the global hotkeys, otherwise the daemon would
-                    // swallow the combination before this window sees it.
+                    // Release the global shortcuts, otherwise the overlay
+                    // would swallow the combination before this window sees it.
                     win::notify(win::MSG_PAUSE_KEYS);
                 }
                 *listening = Some(title.to_string());
@@ -1129,44 +1791,55 @@ fn hotkey_row(ui: &mut Ui, title: &str, sub: &str, h: &mut Hotkey, listening: &m
 fn setup_style(ctx: &egui::Context) {
     // Segoe UI ships with every Windows install, so it costs nothing to ship.
     let mut fonts = egui::FontDefinitions::default();
+    let fallback = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
     if let Ok(bytes) = std::fs::read(r"C:\Windows\Fonts\segoeui.ttf") {
         fonts.font_data.insert("segoe".into(), egui::FontData::from_owned(bytes));
         if let Some(f) = fonts.families.get_mut(&FontFamily::Proportional) {
             f.insert(0, "segoe".into());
         }
     }
+    let mut bold_fonts = fallback;
+    if let Ok(bytes) = std::fs::read(r"C:\Windows\Fonts\seguisb.ttf") {
+        fonts.font_data.insert("segoe-semibold".into(), egui::FontData::from_owned(bytes));
+        bold_fonts.insert(0, "segoe-semibold".into());
+    } else if fonts.font_data.contains_key("segoe") {
+        bold_fonts.insert(0, "segoe".into());
+    }
+    fonts.families.insert(bold_family(), bold_fonts);
     ctx.set_fonts(fonts);
 
     let mut s = (*ctx.style()).clone();
-    s.text_styles.insert(TextStyle::Body, FontId::proportional(15.0));
-    s.text_styles.insert(TextStyle::Button, FontId::proportional(15.0));
-    s.text_styles.insert(TextStyle::Heading, FontId::proportional(24.0));
-    s.text_styles.insert(TextStyle::Small, FontId::proportional(12.5));
+    s.text_styles.insert(TextStyle::Body, FontId::proportional(14.5));
+    s.text_styles.insert(TextStyle::Button, FontId::proportional(14.0));
+    s.text_styles.insert(TextStyle::Heading, FontId::new(22.0, bold_family()));
+    s.text_styles.insert(TextStyle::Small, FontId::proportional(12.0));
     s.spacing.item_spacing = vec2(10.0, 8.0);
     s.spacing.button_padding = vec2(14.0, 5.0);
-    s.spacing.interact_size.y = 28.0;
-    s.spacing.combo_width = 140.0;
+    s.spacing.interact_size.y = 30.0;
+    s.spacing.combo_width = 160.0;
+    s.spacing.menu_margin = egui::Margin::same(8.0);
 
     let v = &mut s.visuals;
     v.dark_mode = true;
     v.override_text_color = Some(TEXT);
     v.panel_fill = BG;
-    v.window_fill = CARD;
+    v.window_fill = Color32::from_rgb(26, 27, 34);
     v.window_stroke = Stroke::new(1.0_f32, BORDER);
-    v.window_rounding = egui::Rounding::same(10.0);
-    v.menu_rounding = egui::Rounding::same(8.0);
+    v.window_rounding = egui::Rounding::same(12.0);
+    v.menu_rounding = egui::Rounding::same(10.0);
     v.extreme_bg_color = INPUT;
     v.faint_bg_color = CARD;
-    v.hyperlink_color = Color32::from_rgb(140, 140, 255);
-    v.selection.bg_fill = ACCENT;
-    v.selection.stroke = Stroke::new(1.0_f32, Color32::WHITE);
-    let r = egui::Rounding::same(7.0);
+    v.hyperlink_color = ACCENT;
+    v.selection.bg_fill = Color32::from_rgb(30, 120, 92);
+    v.selection.stroke = Stroke::new(1.0_f32, ACCENT);
+    v.slider_trailing_fill = true;
+    let r = egui::Rounding::same(8.0);
     v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, BORDER);
     v.widgets.noninteractive.rounding = r;
     for (w, fill, stroke) in [
-        (&mut v.widgets.inactive, Color32::from_rgb(34, 34, 42), BORDER),
-        (&mut v.widgets.hovered, Color32::from_rgb(44, 44, 56), Color32::from_rgb(64, 64, 80)),
-        (&mut v.widgets.active, Color32::from_rgb(54, 54, 70), ACCENT),
+        (&mut v.widgets.inactive, Color32::from_rgb(33, 35, 44), BORDER),
+        (&mut v.widgets.hovered, Color32::from_rgb(42, 45, 56), Color32::from_rgb(66, 70, 86)),
+        (&mut v.widgets.active, Color32::from_rgb(50, 54, 68), ACCENT),
     ] {
         w.weak_bg_fill = fill;
         w.bg_fill = fill;
@@ -1174,7 +1847,7 @@ fn setup_style(ctx: &egui::Context) {
         w.rounding = r;
         w.fg_stroke = Stroke::new(1.0_f32, TEXT);
     }
-    v.widgets.open.weak_bg_fill = Color32::from_rgb(44, 44, 56);
+    v.widgets.open.weak_bg_fill = Color32::from_rgb(42, 45, 56);
     v.widgets.open.rounding = r;
     ctx.set_style(s);
 }
@@ -1195,40 +1868,73 @@ impl eframe::App for App {
         self.poll_update();
         let mut changed = false;
 
+        // Undo/redo first, so the change detection below sees the result.
+        let typing = ctx.memory(|m| m.focused().is_some());
+        if !typing && self.listening.is_none() {
+            let (undo, redo) = ctx.input_mut(|i| {
+                let z = i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::Z));
+                let y = i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::Y))
+                    || i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::Z));
+                (z, y)
+            });
+            if undo {
+                self.pending_history = Some(History::Undo);
+            } else if redo {
+                self.pending_history = Some(History::Redo);
+            }
+        }
+        if let Some(h) = self.pending_history.take() {
+            if self.apply_history(h) {
+                changed = true;
+                self.toast(match h {
+                    History::Undo => "Undone",
+                    History::Redo => "Redone",
+                });
+            }
+        }
+        let before = self.snapshot();
+
         egui::SidePanel::left("side")
-            .exact_width(220.0)
+            .exact_width(236.0)
             .resizable(false)
             .frame(egui::Frame::none().fill(SIDE).stroke(Stroke::new(1.0_f32, BORDER)).inner_margin(egui::Margin::symmetric(14.0, 16.0)))
             .show(ctx, |ui| self.sidebar(ui, &mut changed));
 
         egui::CentralPanel::default().frame(egui::Frame::none().fill(BG).inner_margin(egui::Margin::symmetric(26.0, 18.0))).show(ctx, |ui| {
-            self.update_banner(ui);
-            if !self.daemon_running {
-                egui::Frame::none().fill(Color32::from_rgb(44, 34, 16)).stroke(Stroke::new(1.0_f32, Color32::from_rgb(110, 80, 30))).rounding(8.0).inner_margin(egui::Margin::symmetric(12.0, 6.0)).show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("The crosshair is not running.").color(Color32::from_rgb(255, 200, 110)));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if primary(ui, "Start") {
-                                let _ = std::process::Command::new(daemon_exe()).spawn();
-                            }
-                        });
-                    });
-                });
-                ui.add_space(8.0);
-            }
+            self.banners(ui);
             match self.page {
-                Page::Profile => self.profile_page(ui, &mut changed),
-                Page::General => self.general_page(ui, &mut changed),
+                Page::Crosshair => self.crosshair_page(ui, &mut changed),
+                Page::Settings => self.settings_page(ui, &mut changed),
             }
         });
 
+        match self.modal {
+            Modal::Gallery => self.gallery(ctx, &mut changed),
+            Modal::Welcome => self.welcome(ctx, &mut changed),
+            Modal::None => {}
+        }
+
+        if let Some((text, at)) = &self.toast {
+            if at.elapsed() < Duration::from_millis(2600) {
+                egui::Area::new(egui::Id::new("toast")).order(egui::Order::Tooltip).anchor(Align2::CENTER_BOTTOM, vec2(118.0, -22.0)).interactable(false).show(ctx, |ui| {
+                    egui::Frame::none().fill(Color32::from_rgb(36, 39, 48)).stroke(Stroke::new(1.0_f32, Color32::from_rgb(60, 64, 78))).rounding(10.0).inner_margin(egui::Margin::symmetric(14.0, 8.0)).show(ui, |ui| {
+                        ui.label(RichText::new(text.as_str()).color(TEXT));
+                    });
+                });
+                ctx.request_repaint_after(Duration::from_millis(300));
+            } else {
+                self.toast = None;
+            }
+        }
+
+        self.record(before);
         self.flush(changed, ctx);
         ctx.request_repaint_after(Duration::from_millis(700));
     }
 }
 
 pub fn run() {
-    // After an update the old settings window needs a moment to exit.
+    // After a 1.x update the old window needs a moment to exit.
     if let Some(ms) = arg("--delay").and_then(|s| s.parse::<u64>().ok()) {
         std::thread::sleep(Duration::from_millis(ms.min(5000)));
     }
@@ -1239,11 +1945,16 @@ pub fn run() {
         win::focus_settings();
         return;
     }
+    let icon = {
+        let pm = render::logo(64);
+        let rgba: Vec<u8> = pm.pixels().iter().flat_map(|p| {
+            let d = p.demultiply();
+            [d.red(), d.green(), d.blue(), d.alpha()]
+        }).collect();
+        egui::IconData { rgba, width: 64, height: 64 }
+    };
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("Crosshair Settings")
-            .with_inner_size([900.0, 700.0])
-            .with_min_inner_size([820.0, 620.0]),
+        viewport: egui::ViewportBuilder::default().with_title(APP_NAME).with_icon(icon).with_inner_size([960.0, 720.0]).with_min_inner_size([880.0, 620.0]),
         renderer: eframe::Renderer::Glow,
         multisampling: 0,
         depth_buffer: 0,
@@ -1251,7 +1962,7 @@ pub fn run() {
         ..Default::default()
     };
     let _ = eframe::run_native(
-        "Crosshair Settings",
+        APP_NAME,
         options,
         Box::new(|cc| {
             setup_style(&cc.egui_ctx);

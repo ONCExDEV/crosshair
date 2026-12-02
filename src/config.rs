@@ -19,6 +19,9 @@ pub struct Profile {
     pub dot: bool,
     pub dot_size: u32,
     pub dot_round: bool,
+    /// Give the dot its own color instead of the main one.
+    pub dot_own_color: bool,
+    pub dot_color: [u8; 4],
 
     pub circle: bool,
     pub circle_radius: u32,
@@ -85,6 +88,8 @@ impl Default for Profile {
             dot: false,
             dot_size: 2,
             dot_round: false,
+            dot_own_color: false,
+            dot_color: [255, 64, 64, 255],
             circle: false,
             circle_radius: 12,
             circle_thick: 2,
@@ -294,6 +299,10 @@ pub struct Config {
     /// Open the settings window when the exe is started by hand.
     /// Starting with Windows always stays in the tray.
     pub open_settings_on_start: bool,
+    /// Ask GitHub whether a newer version exists when the settings open.
+    pub check_updates: bool,
+    /// The welcome card has been closed once.
+    pub welcome_done: bool,
     pub hotkeys: Hotkeys,
     pub profiles: Vec<Profile>,
 }
@@ -307,15 +316,31 @@ impl Default for Config {
             hide_outside_games: false,
             keep_on_top: true,
             open_settings_on_start: true,
+            check_updates: true,
+            welcome_done: false,
             hotkeys: Hotkeys::default(),
             profiles: default_profiles(),
         }
     }
 }
 
+fn appdata() -> PathBuf {
+    std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// `%APPDATA%\Pinpoint`. The first time, profiles from the 1.x folder
+/// (`%APPDATA%\Crosshair`) are copied over; the old folder is left alone.
 pub fn dir() -> PathBuf {
-    let base = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
-    base.join("Crosshair")
+    static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        let new = appdata().join("Pinpoint");
+        let old = appdata().join("Crosshair").join("config.toml");
+        if !new.join("config.toml").exists() && old.exists() && std::fs::create_dir_all(&new).is_ok() {
+            let _ = std::fs::copy(&old, new.join("config.toml"));
+        }
+        new
+    })
+    .clone()
 }
 
 pub fn path() -> PathBuf {
@@ -419,4 +444,78 @@ pub fn import_code(code: &str) -> Option<Profile> {
     let mut p: Profile = toml::from_str(std::str::from_utf8(&bytes).ok()?).ok()?;
     p.sanitize();
     Some(p)
+}
+
+/// A Pinpoint share code (`XH1:...`) or a Valorant crosshair code (`0;P;...`).
+pub fn import_any(code: &str) -> Option<Profile> {
+    let mut p = import_code(code).or_else(|| crate::valorant::import(code))?;
+    p.sanitize();
+    Some(p)
+}
+
+/// All profiles in one file, for "Save a backup" / "Load a backup".
+#[derive(Serialize, Deserialize, Default)]
+#[serde(default)]
+struct Backup {
+    app: String,
+    profiles: Vec<Profile>,
+}
+
+pub fn backup_text(profiles: &[Profile]) -> String {
+    let b = Backup { app: format!("Pinpoint {}", env!("CARGO_PKG_VERSION")), profiles: profiles.to_vec() };
+    toml::to_string_pretty(&b).unwrap_or_default()
+}
+
+/// Profiles from a backup file. Also accepts a whole config.toml.
+pub fn read_backup(text: &str) -> Option<Vec<Profile>> {
+    let b: Backup = toml::from_str(text).ok()?;
+    let mut v = b.profiles;
+    if v.is_empty() {
+        return None;
+    }
+    for p in &mut v {
+        p.sanitize();
+    }
+    Some(v)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn share_code_round_trip() {
+        let mut p = presets()[3].clone();
+        p.games.push("game.exe".into());
+        let back = import_any(&export_code(&p)).unwrap();
+        assert_eq!(back.name, p.name);
+        assert_eq!(back.cross_len, p.cross_len);
+        assert!(back.games.is_empty(), "share codes never carry the game list");
+    }
+
+    #[test]
+    fn backup_round_trip() {
+        let v = presets();
+        let back = read_backup(&backup_text(&v)).unwrap();
+        assert_eq!(back.len(), v.len());
+        assert_eq!(back[5], v[5]);
+    }
+
+    #[test]
+    fn old_config_still_loads() {
+        let text = "enabled = true\nactive = 0\n[[profiles]]\nname = \"Old\"\ncross_len = 9\n";
+        let mut c: Config = toml::from_str(text).unwrap();
+        c.sanitize();
+        assert_eq!(c.profiles[0].name, "Old");
+        assert_eq!(c.profiles[0].cross_len, 9);
+        assert!(c.check_updates);
+        assert!(!c.profiles[0].dot_own_color);
+    }
+
+    #[test]
+    fn garbage_is_rejected() {
+        assert!(import_any("hello").is_none());
+        assert!(import_any("XH1:!!!").is_none());
+        assert!(read_backup("nope = 1").is_none());
+    }
 }
