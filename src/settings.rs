@@ -14,6 +14,7 @@ use std::time::{Duration, Instant, SystemTime};
 use eframe::egui::{self, pos2, vec2, Align, Align2, Color32, FontFamily, FontId, Layout, Pos2, Rect, RichText, Sense, Stroke, TextStyle, Ui};
 use windows::core::w;
 use xh::config::{self, Config, Hotkey, Hotkeys, Profile};
+use xh::shortcut::{self, Place, PLACES};
 use xh::{render, update, win, APP_NAME};
 
 // ---------------------------------------------------------------------- theme
@@ -84,6 +85,8 @@ enum Modal {
     None,
     Gallery,
     Welcome,
+    /// "Add shortcuts?" on its own, for people who already saw the welcome.
+    Shortcuts,
 }
 
 enum Upd {
@@ -190,6 +193,11 @@ struct App {
     redo: Vec<Snapshot>,
     last_edit: Option<Instant>,
     pending_history: Option<History>,
+
+    /// Shortcuts found on the desktop and in the Start menu, by `PLACES` index.
+    shortcuts: [shortcut::Found; 2],
+    /// The answers in the "add shortcuts?" question.
+    want_shortcut: [bool; 2],
 }
 
 fn c32(c: [u8; 4]) -> Color32 {
@@ -262,7 +270,14 @@ impl App {
             redo: Vec::new(),
             last_edit: None,
             pending_history: None,
+            shortcuts: Default::default(),
+            want_shortcut: [true, true],
         };
+        app.refresh_shortcuts();
+        app.want_shortcut = [0, 1].map(|i| !app.shortcuts[i].has_current());
+        if !welcome && !app.cfg.shortcuts_asked && app.want_shortcut.iter().any(|w| *w) {
+            app.modal = Modal::Shortcuts;
+        }
         if app.cfg.check_updates {
             app.spawn_check(ctx);
         }
@@ -280,6 +295,7 @@ impl App {
         match arg("--modal").as_deref() {
             Some("gallery") => app.modal = Modal::Gallery,
             Some("welcome") => app.modal = Modal::Welcome,
+            Some("shortcuts") => app.modal = Modal::Shortcuts,
             Some("none") => app.modal = Modal::None,
             _ => {}
         }
@@ -294,6 +310,100 @@ impl App {
 
     fn toast(&mut self, text: impl Into<String>) {
         self.toast = Some((text.into(), Instant::now()));
+    }
+
+    // ---------------------------------------------------------- shortcuts
+
+    fn refresh_shortcuts(&mut self) {
+        let exe = own_exe();
+        self.shortcuts = PLACES.map(|p| shortcut::scan(p, &exe));
+    }
+
+    /// Creates or updates the shortcuts the user switched on in the question.
+    fn apply_shortcut_choices(&mut self, changed: &mut bool) {
+        let exe = own_exe();
+        let mut made = Vec::new();
+        let mut errors = Vec::new();
+        for (i, place) in PLACES.iter().enumerate() {
+            if self.want_shortcut[i] && !self.shortcuts[i].has_current() {
+                match shortcut::add(*place, &exe) {
+                    Ok(()) => made.push(place_name(*place)),
+                    Err(e) => errors.push(e),
+                }
+            }
+        }
+        self.cfg.shortcuts_asked = true;
+        *changed = true;
+        self.refresh_shortcuts();
+        if let Some(e) = errors.first() {
+            self.toast(e.clone());
+        } else if !made.is_empty() {
+            self.toast(format!("Shortcut added: {}", made.join(" and ")));
+        }
+    }
+
+    /// The two "shortcut?" switches, used by the welcome screen and the
+    /// stand-alone question.
+    fn shortcut_choices(&mut self, ui: &mut Ui) {
+        egui::Frame::none().fill(CARD).stroke(Stroke::new(1.0_f32, BORDER)).rounding(12.0).inner_margin(egui::Margin::symmetric(16.0, 4.0)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.data_mut(|d| d.insert_temp(egui::Id::new("row_first"), true));
+            for (i, place) in PLACES.iter().enumerate() {
+                let found = &self.shortcuts[i];
+                let (title, sub) = match (place, found.has_current(), !found.other_copy.is_empty()) {
+                    (Place::Desktop, true, _) => ("On your desktop", "Already there"),
+                    (Place::StartMenu, true, _) => ("In the Start menu", "Already there"),
+                    (Place::Desktop, false, true) => ("Update my desktop shortcut", "It still opens an older copy"),
+                    (Place::StartMenu, false, true) => ("Update my Start menu shortcut", "It still opens an older copy"),
+                    (Place::Desktop, false, false) => ("Shortcut on my desktop", "Double-click it to open Pinpoint"),
+                    (Place::StartMenu, false, false) => ("Shortcut in the Start menu", "Find Pinpoint by typing its name in Start"),
+                };
+                let done = found.has_current();
+                row(ui, title, sub, |ui| {
+                    if done {
+                        ui.label(RichText::new("✔").color(ACCENT));
+                    } else {
+                        toggle(ui, &mut self.want_shortcut[i]);
+                    }
+                });
+            }
+        });
+    }
+
+    fn shortcuts_modal(&mut self, ctx: &egui::Context, changed: &mut bool) {
+        let mut apply = false;
+        let mut skip = false;
+        let logo = self.logo.id();
+        skip |= modal(ctx, "shortcuts", 470.0, |ui| {
+            ui.horizontal(|ui| {
+                ui.add(egui::Image::new((logo, vec2(40.0, 40.0))));
+                ui.vertical(|ui| {
+                    ui.label(RichText::new("Quick access").font(bold(20.0)).color(TEXT));
+                    ui.label(RichText::new(format!("Want an easy way to open {APP_NAME}?")).color(MUTED));
+                });
+            });
+            ui.add_space(12.0);
+            self.shortcut_choices(ui);
+            ui.add_space(6.0);
+            ui.label(RichText::new("You can change this later in Settings.").size(12.5).color(MUTED));
+            ui.add_space(12.0);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if primary(ui, "Done") {
+                    apply = true;
+                }
+                if ui.button("Not now").clicked() {
+                    skip = true;
+                }
+            });
+        });
+        if apply {
+            self.apply_shortcut_choices(changed);
+            self.modal = Modal::None;
+        } else if skip {
+            self.cfg.shortcuts_asked = true;
+            *changed = true;
+            self.modal = Modal::None;
+        }
     }
 
     // ------------------------------------------------------------- updates
@@ -975,8 +1085,21 @@ impl App {
                 row(ui, "Keep it above the game", "Leave this on unless the crosshair flickers", |ui| *changed |= toggle(ui, &mut self.cfg.keep_on_top));
             });
 
-            caption(ui, "Starting up");
+            caption(ui, "Opening Pinpoint");
+            let mut shortcut_change: Option<(Place, bool)> = None;
             card(ui, |ui| {
+                for (i, place) in PLACES.iter().enumerate() {
+                    let (title, sub) = match place {
+                        Place::Desktop => ("Shortcut on the desktop", "Double-click it to open Pinpoint"),
+                        Place::StartMenu => ("Shortcut in the Start menu", "Find Pinpoint by typing its name in Start"),
+                    };
+                    let mut on = self.shortcuts[i].has_current();
+                    row(ui, title, sub, |ui| {
+                        if toggle(ui, &mut on) {
+                            shortcut_change = Some((*place, on));
+                        }
+                    });
+                }
                 row(ui, "Start with Windows", "Starts quietly in the tray when you log in", |ui| {
                     if toggle(ui, &mut self.autostart) {
                         win::set_autostart(self.autostart, &own_exe());
@@ -984,6 +1107,19 @@ impl App {
                 });
                 row(ui, &format!("Open this window when I start {APP_NAME}"), "Starting with Windows always stays in the tray", |ui| *changed |= toggle(ui, &mut self.cfg.open_settings_on_start));
             });
+            if let Some((place, on)) = shortcut_change {
+                let exe = own_exe();
+                if on {
+                    if let Err(e) = shortcut::add(place, &exe) {
+                        self.toast(e);
+                    }
+                } else {
+                    shortcut::remove(place, &exe);
+                }
+                self.cfg.shortcuts_asked = true;
+                *changed = true;
+                self.refresh_shortcuts();
+            }
 
             caption(ui, "Games");
             card(ui, |ui| {
@@ -1171,7 +1307,10 @@ impl App {
         let mut done = false;
         let logo = self.logo.id();
         let hk = self.cfg.hotkeys.clone();
-        done |= modal(ctx, "welcome", 520.0, |ui| {
+        let ask_shortcuts = self.want_shortcut.iter().any(|w| *w) || self.shortcuts.iter().any(|f| !f.other_copy.is_empty());
+        // Clicking outside or Esc closes it without making shortcuts; the
+        // question then comes back on its own next time.
+        let dismissed = modal(ctx, "welcome", 520.0, |ui| {
             ui.horizontal(|ui| {
                 ui.add(egui::Image::new((logo, vec2(48.0, 48.0))));
                 ui.vertical(|ui| {
@@ -1201,14 +1340,24 @@ impl App {
             ui.add_space(2.0);
             egui::Frame::none().fill(CARD).stroke(Stroke::new(1.0_f32, BORDER)).rounding(12.0).inner_margin(egui::Margin::symmetric(16.0, 10.0)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                egui::Grid::new("welcome_keys").num_columns(2).spacing(vec2(24.0, 8.0)).show(ui, |ui| {
-                    for (name, h) in [("Show / hide", &hk.toggle), ("Next crosshair", &hk.next), ("Move crosshair", &hk.drag), (&*format!("Open {APP_NAME}"), &hk.settings)] {
-                        ui.label(RichText::new(name).color(SOFT_TEXT));
+                egui::Grid::new("welcome_keys").num_columns(4).spacing(vec2(12.0, 8.0)).show(ui, |ui| {
+                    let open = format!("Open {APP_NAME}");
+                    let keys = [("Show / hide", &hk.toggle), ("Next crosshair", &hk.next), ("Move it", &hk.drag), (open.as_str(), &hk.settings)];
+                    for (i, (name, h)) in keys.iter().enumerate() {
+                        ui.label(RichText::new(*name).size(13.5).color(SOFT_TEXT));
                         keycap(ui, &hotkey_text(h));
-                        ui.end_row();
+                        if i % 2 == 1 {
+                            ui.end_row();
+                        }
                     }
                 });
             });
+            if ask_shortcuts {
+                ui.add_space(12.0);
+                ui.label(RichText::new("QUICK ACCESS").font(bold(11.0)).color(MUTED));
+                ui.add_space(2.0);
+                self.shortcut_choices(ui);
+            }
             ui.add_space(8.0);
             ui.label(RichText::new("Tip: run your game in Borderless or Windowed mode, otherwise the crosshair can't show on top.").size(12.5).color(MUTED));
             ui.add_space(12.0);
@@ -1218,7 +1367,10 @@ impl App {
                 }
             });
         });
-        if done {
+        if done && ask_shortcuts {
+            self.apply_shortcut_choices(changed);
+        }
+        if done || dismissed {
             self.modal = Modal::None;
             if !self.cfg.welcome_done {
                 self.cfg.welcome_done = true;
@@ -1246,6 +1398,24 @@ impl App {
                 ui.add_space(8.0);
             }
         }
+        if self.modal == Modal::None && self.shortcuts.iter().any(|f| !f.other_copy.is_empty()) {
+            let mut fix = false;
+            banner(ui, true, "A shortcut still opens an older copy of the app.", |ui| {
+                if primary(ui, "Update it") {
+                    fix = true;
+                }
+            });
+            if fix {
+                let exe = own_exe();
+                let result: Result<usize, String> = PLACES.iter().map(|p| shortcut::update_other_copies(*p, &exe)).sum();
+                match result {
+                    Ok(n) => self.toast(format!("Updated {n} shortcut{}", if n == 1 { "" } else { "s" })),
+                    Err(e) => self.toast(e),
+                }
+                self.refresh_shortcuts();
+            }
+            ui.add_space(8.0);
+        }
         if self.autostart && win::autostart_points_elsewhere(&own_exe()) {
             let mut fix = false;
             banner(ui, true, "\"Start with Windows\" still starts an older copy of the app.", |ui| {
@@ -1271,6 +1441,13 @@ impl App {
 }
 
 // -------------------------------------------------------------------- widgets
+
+fn place_name(p: Place) -> &'static str {
+    match p {
+        Place::Desktop => "desktop",
+        Place::StartMenu => "Start menu",
+    }
+}
 
 fn caption(ui: &mut Ui, text: &str) {
     ui.add_space(14.0);
@@ -1911,6 +2088,7 @@ impl eframe::App for App {
         match self.modal {
             Modal::Gallery => self.gallery(ctx, &mut changed),
             Modal::Welcome => self.welcome(ctx, &mut changed),
+            Modal::Shortcuts => self.shortcuts_modal(ctx, &mut changed),
             Modal::None => {}
         }
 
@@ -1954,7 +2132,7 @@ pub fn run() {
         egui::IconData { rgba, width: 64, height: 64 }
     };
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_title(APP_NAME).with_icon(icon).with_inner_size([960.0, 720.0]).with_min_inner_size([880.0, 620.0]),
+        viewport: egui::ViewportBuilder::default().with_title(APP_NAME).with_icon(icon).with_inner_size([960.0, 720.0]).with_min_inner_size([880.0, 680.0]),
         renderer: eframe::Renderer::Glow,
         multisampling: 0,
         depth_buffer: 0,

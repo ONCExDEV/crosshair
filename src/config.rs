@@ -303,6 +303,8 @@ pub struct Config {
     pub check_updates: bool,
     /// The welcome card has been closed once.
     pub welcome_done: bool,
+    /// The user has answered the "add shortcuts?" question once.
+    pub shortcuts_asked: bool,
     pub hotkeys: Hotkeys,
     pub profiles: Vec<Profile>,
 }
@@ -318,6 +320,7 @@ impl Default for Config {
             open_settings_on_start: true,
             check_updates: true,
             welcome_done: false,
+            shortcuts_asked: false,
             hotkeys: Hotkeys::default(),
             profiles: default_profiles(),
         }

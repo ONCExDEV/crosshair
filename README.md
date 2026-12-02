@@ -23,8 +23,8 @@ Tiny, free and open source. Pick a crosshair, make it yours, and it sits pixel-p
 ## Quick start
 
 1. **[Download `Pinpoint.exe`](https://github.com/ONCExDEV/crosshair/releases/latest/download/Pinpoint.exe)** and double-click it. Nothing to install.
-2. A crosshair appears in the middle of your screen. Pick another one on the left, or press **+ Add** for the gallery.
-3. Close the window when you're done. Pinpoint keeps running in the tray, bottom right of your taskbar.
+2. A crosshair appears in the middle of your screen. The welcome screen asks if you want a shortcut on your desktop and in the Start menu, so you can find Pinpoint again later.
+3. Pick another crosshair on the left, or press **+ Add** for the gallery. Close the window when you're done; Pinpoint keeps running in the tray, bottom right of your taskbar.
 
 Your game must run in **Borderless** or **Windowed** mode. Windows warning on first start? See [Windows warnings](#windows-warnings).
 
@@ -39,6 +39,7 @@ Your game must run in **Borderless** or **Windowed** mode. Windows warning on fi
 | ↩️ **Undo / redo** | `Ctrl + Z` and `Ctrl + Y`. |
 | 🎨 **Dot color** | Give the center dot its own color. |
 | 💾 **Backups** | Save all crosshairs to one file and load them anywhere. |
+| 🖥️ **Shortcuts** | Asks once if you want a desktop and Start menu shortcut, and fixes shortcuts that still open an old copy. |
 | 🛡️ **No more Defender false alarm** | The app no longer downloads or replaces itself. [Why this mattered](#windows-warnings). |
 
 Full list in the [changelog](CHANGELOG.md).
@@ -46,8 +47,9 @@ Full list in the [changelog](CHANGELOG.md).
 ### Coming from Crosshair 1.x?
 
 1. Download `Pinpoint.exe` and start it. Your crosshairs and shortcuts are copied over automatically. If the old app is still running, Pinpoint closes it and takes over.
-2. Used **Start with Windows**? Pinpoint shows a bar *"Start with Windows still starts an older copy"*. Press **Use this one**.
-3. Delete the old `crosshair.exe`.
+2. Pinpoint asks if you want shortcuts. Old shortcuts to `crosshair.exe` are updated to Pinpoint if you say yes.
+3. Used **Start with Windows**? Pinpoint shows a bar *"Start with Windows still starts an older copy"*. Press **Use this one**.
+4. Delete the old `crosshair.exe`.
 
 Pressing **Update** inside 1.x also works: it installs version 2 in place of the old exe.
 
@@ -155,6 +157,7 @@ Pinpoint is built to look like a normal desktop program to any game and anti-che
 | Register shortcuts with the standard `RegisterHotKey` call | Install a keyboard or mouse hook |
 | Listen for foreground window changes, only when a feature needs it | Capture your screen or hide itself from capture |
 | Ask GitHub if there's a new version (optional, only while the window is open) | Download, install or replace any program file |
+| Make a desktop or Start menu shortcut, only when you say yes | Add itself to startup or anywhere else without asking |
 | Ship as a plain, unpacked and unobfuscated exe | Use a packer, a driver or administrator rights |
 
 > [!IMPORTANT]
@@ -164,11 +167,13 @@ Pinpoint is built to look like a normal desktop program to any game and anti-che
 
 When the window opens, Pinpoint asks GitHub once whether a newer version exists (you can turn this off under **Settings → Updates**). If there is one, a **Download** button appears. It opens the release page in your browser; download the new `Pinpoint.exe` and replace the old one. Your crosshairs are stored separately, so they stay.
 
+Did your browser save the new version under another name, like `Pinpoint (1).exe`? Just start it. If your shortcut or **Start with Windows** still opens the old copy, Pinpoint shows a bar with a button to fix it.
+
 ## Settings and uninstalling
 
 Your crosshairs are stored in `%APPDATA%\Pinpoint\config.toml` and saved the moment you change something. Open the folder from **Settings → About → Settings folder**. To remove Pinpoint:
 
-1. Turn off **Start with Windows**, if you turned it on.
+1. In **Settings → Opening Pinpoint**, turn off **Start with Windows** and both shortcuts.
 2. Right-click the tray icon → **Exit**.
 3. Delete the `.exe` and the `%APPDATA%\Pinpoint` folder (and `%APPDATA%\Crosshair` if you used 1.x).
 

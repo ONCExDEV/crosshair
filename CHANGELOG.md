@@ -1,5 +1,16 @@
 # Changelog
 
+## 2.0.1
+
+### New
+- **Quick access.** The welcome screen asks whether you want a shortcut on your desktop and in the Start menu. Nothing is created until you press *Got it*. If you already saw the welcome in 2.0.0, Pinpoint asks this once on its own.
+- If a shortcut still opens an older copy (for example after a new download was saved as `Pinpoint (1).exe`), Pinpoint offers to update it.
+- **Settings → Opening Pinpoint** has switches for the desktop and Start menu shortcuts.
+
+### Fixed
+- Starting Pinpoint while Crosshair 1.x was still running opened the old window. Pinpoint now closes 1.x and takes over.
+- When "Start with Windows" still starts an older copy, Pinpoint offers to fix it with one click.
+
 ## 2.0.0
 
 *Crosshair* is now **Pinpoint**.

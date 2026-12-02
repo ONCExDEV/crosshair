@@ -1,5 +1,6 @@
 pub mod config;
 pub mod render;
+pub mod shortcut;
 pub mod update;
 pub mod valorant;
 pub mod win;

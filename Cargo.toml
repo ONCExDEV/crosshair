@@ -1,6 +1,6 @@
 [package]
 name = "pinpoint"
-version = "2.0.0"
+version = "2.0.1"
 edition = "2021"
 description = "Pinpoint: a tiny, injection-free crosshair overlay for Windows"
 license = "MIT"
@@ -34,6 +34,8 @@ features = [
     "Win32_Graphics_Gdi",
     "Win32_Networking_WinHttp",
     "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_LibraryLoader",
     "Win32_System_Registry",
