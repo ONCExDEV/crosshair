@@ -98,6 +98,15 @@ pub fn write(lnk: &Path, exe: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// True when both paths name the same file. Resolves short (8.3) names such
+/// as `RUNNER~1`, so `C:\Users\RUNNER~1\a.exe` matches `C:\Users\runneradmin\a.exe`.
+pub fn same_file(a: &Path, b: &Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(x), Ok(y)) => x.as_os_str().to_string_lossy().to_lowercase() == y.as_os_str().to_string_lossy().to_lowercase(),
+        _ => a.as_os_str().to_string_lossy().to_lowercase() == b.as_os_str().to_string_lossy().to_lowercase(),
+    }
+}
+
 /// Is this a program name the app has shipped under?
 fn is_app_exe(path: &str) -> bool {
     let name = Path::new(path).file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
@@ -107,7 +116,6 @@ fn is_app_exe(path: &str) -> bool {
 /// Looks at the .lnk files directly in `dir`.
 pub fn scan_dir(dir: &Path, exe: &Path) -> Found {
     let mut found = Found::default();
-    let me = exe.display().to_string().to_lowercase();
     let Ok(entries) = std::fs::read_dir(dir) else { return found };
     for e in entries.flatten() {
         let p = e.path();
@@ -115,7 +123,7 @@ pub fn scan_dir(dir: &Path, exe: &Path) -> Found {
             continue;
         }
         let Some(t) = target(&p) else { continue };
-        if t.to_lowercase() == me {
+        if same_file(Path::new(&t), exe) {
             found.current.push(p);
         } else if is_app_exe(&t) {
             found.other_copy.push(p);
@@ -175,7 +183,7 @@ mod tests {
         write(&dir.join("mine.lnk"), &me).unwrap();
         write(&dir.join("old.lnk"), &old).unwrap();
         write(&dir.join("notepad.lnk"), other_app).unwrap();
-        assert_eq!(target(&dir.join("mine.lnk")).unwrap().to_lowercase(), me.display().to_string().to_lowercase());
+        assert!(same_file(Path::new(&target(&dir.join("mine.lnk")).unwrap()), &me));
 
         let f = scan_dir(&dir, &me);
         assert_eq!(f.current.len(), 1);
@@ -186,6 +194,23 @@ mod tests {
         let f = scan_dir(&dir, &me);
         assert_eq!((f.current.len(), f.other_copy.len()), (2, 0));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn short_and_long_names_are_the_same_file() {
+        use windows::Win32::Storage::FileSystem::GetShortPathNameW;
+        let dir = std::env::temp_dir().join(format!("pinpoint long folder name {}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("Pinpoint.exe");
+        std::fs::write(&exe, b"MZ").unwrap();
+        let long = wide(&exe.display().to_string());
+        let mut buf = [0u16; 1024];
+        let n = unsafe { GetShortPathNameW(PCWSTR(long.as_ptr()), Some(&mut buf)) } as usize;
+        let short = PathBuf::from(String::from_utf16_lossy(&buf[..n]));
+        assert!(n > 0);
+        assert!(same_file(&short, &exe), "{} vs {}", short.display(), exe.display());
+        assert!(!same_file(&dir.join("other.exe"), &exe));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -231,10 +231,13 @@ pub fn autostart_command() -> Option<String> {
 /// True when "Start with Windows" is on but starts another copy of the app
 /// (for example the old crosshair.exe after moving to Pinpoint.exe).
 pub fn autostart_points_elsewhere(exe: &Path) -> bool {
-    match autostart_command() {
-        Some(cmd) => !cmd.to_lowercase().contains(&exe.display().to_string().to_lowercase()),
-        None => false,
-    }
+    let Some(cmd) = autostart_command() else { return false };
+    // The command is `"C:\path\app.exe" --background`.
+    let path = match cmd.trim().strip_prefix('"') {
+        Some(rest) => rest.split('"').next().unwrap_or_default().to_string(),
+        None => cmd.split_whitespace().next().unwrap_or_default().to_string(),
+    };
+    !crate::shortcut::same_file(Path::new(&path), exe)
 }
 
 pub fn set_autostart(on: bool, exe: &Path) {
