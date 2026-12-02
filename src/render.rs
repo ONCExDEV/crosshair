@@ -139,29 +139,34 @@ fn rotation_tf(deg: f32, c: f32) -> Transform {
     if deg != 0.0 { Transform::from_rotate_at(deg, c, c) } else { Transform::identity() }
 }
 
-fn draw(pm: &mut Pixmap, shape: &Shape, c: f32, color: [u8; 4], grow: f32) {
-    let id = Transform::identity();
+/// Draws one part. `base` scales the whole drawing (identity for the real
+/// overlay, 2x, 3x... for a zoomed preview), so a zoomed preview is drawn
+/// smooth at that size instead of being a blown-up 1x bitmap.
+fn draw(pm: &mut Pixmap, shape: &Shape, c: f32, color: [u8; 4], grow: f32, base: Transform) {
+    // Whole-number zoom keeps straight lines on exact pixels; anything else
+    // needs anti-aliasing to stay even.
+    let odd_scale = base.sx.fract() != 0.0;
     match shape {
         Shape::Rects { rects, tf, aa } => {
-            let paint = paint(color, *aa);
+            let paint = paint(color, *aa || odd_scale);
             for &(x, y, w, h) in rects {
                 if w <= 0.0 || h <= 0.0 {
                     continue;
                 }
                 if let Some(r) = Rect::from_xywh(x - grow, y - grow, w + 2.0 * grow, h + 2.0 * grow) {
-                    pm.fill_path(&PathBuilder::from_rect(r), &paint, FillRule::Winding, *tf, None);
+                    pm.fill_path(&PathBuilder::from_rect(r), &paint, FillRule::Winding, tf.post_concat(base), None);
                 }
             }
         }
         Shape::Stroked { path, width, tf } => {
             let stroke = Stroke { width: width + 2.0 * grow, line_join: LineJoin::Round, ..Default::default() };
-            pm.stroke_path(path, &paint(color, true), &stroke, *tf, None);
+            pm.stroke_path(path, &paint(color, true), &stroke, tf.post_concat(base), None);
         }
         Shape::Disc { r } => {
             let mut pb = PathBuilder::new();
             pb.push_circle(c, c, r + grow);
             if let Some(path) = pb.finish() {
-                pm.fill_path(&path, &paint(color, true), FillRule::Winding, id, None);
+                pm.fill_path(&path, &paint(color, true), FillRule::Winding, base, None);
             }
         }
         Shape::Ring { r, width } => {
@@ -169,7 +174,7 @@ fn draw(pm: &mut Pixmap, shape: &Shape, c: f32, color: [u8; 4], grow: f32) {
             pb.push_circle(c, c, *r);
             if let Some(path) = pb.finish() {
                 let stroke = Stroke { width: width + 2.0 * grow, ..Default::default() };
-                pm.stroke_path(&path, &paint(color, true), &stroke, id, None);
+                pm.stroke_path(&path, &paint(color, true), &stroke, base, None);
             }
         }
     }
@@ -228,10 +233,18 @@ fn shapes(p: &Profile, c: f32) -> Vec<(Shape, [u8; 4])> {
 }
 
 fn fill_rect(pm: &mut Pixmap, r: R, color: [u8; 4]) {
-    draw(pm, &Shape::Rects { rects: vec![r], tf: Transform::identity(), aa: false }, 0.0, color, 0.0);
+    draw(pm, &Shape::Rects { rects: vec![r], tf: Transform::identity(), aa: false }, 0.0, color, 0.0, Transform::identity());
 }
 
+/// The crosshair at its real size, pixel for pixel. Used by the overlay.
 pub fn render(p: &Profile, hint: bool) -> Frame {
+    render_scaled(p, hint, 1.0)
+}
+
+/// The crosshair drawn `scale` times bigger (for a zoomed preview). Shapes
+/// are drawn at that size, so circles and diagonals stay smooth.
+pub fn render_scaled(p: &Profile, hint: bool, scale: f32) -> Frame {
+    let scale = scale.clamp(0.25, 16.0);
     let img = load_image(p);
     let mut size = ((extent(p, &img) * 2.0).ceil() as u32 + 4).clamp(8, 1024);
     if hint {
@@ -241,11 +254,13 @@ pub fn render(p: &Profile, hint: bool) -> Frame {
         size += 1;
     }
     let c = (size / 2) as f32;
+    let px = ((size as f32 * scale).round() as u32).clamp(2, 4096);
+    let tf = Transform::from_scale(scale, scale);
 
-    let mut base = Pixmap::new(size, size).expect("pixmap");
+    let mut base = Pixmap::new(px, px).expect("pixmap");
     if hint {
         // Visible drag area while repositioning.
-        let s = size as f32;
+        let s = px as f32;
         fill_rect(&mut base, (0.0, 0.0, s, s), [0, 0, 0, 110]);
         let white = [255, 255, 255, 200];
         for r in [(0.0, 0.0, s, 1.0), (0.0, s - 1.0, s, 1.0), (0.0, 0.0, 1.0, s), (s - 1.0, 0.0, 1.0, s)] {
@@ -255,31 +270,31 @@ pub fn render(p: &Profile, hint: bool) -> Frame {
 
     // Everything is drawn opaque into a layer, then composited once with
     // the profile opacity so overlapping shapes never double-blend.
-    let mut layer = Pixmap::new(size, size).expect("pixmap");
+    let mut layer = Pixmap::new(px, px).expect("pixmap");
     let id = Transform::identity();
 
     if let Some(img) = &img {
         let s = p.image_scale;
         let tx = c - img.width() as f32 * s / 2.0;
         let ty = c - img.height() as f32 * s / 2.0;
-        let pp = PixmapPaint { quality: FilterQuality::Bilinear, ..Default::default() };
-        layer.draw_pixmap(0, 0, img.as_ref(), &pp, Transform::from_row(s, 0.0, 0.0, s, tx, ty), None);
+        let pp = PixmapPaint { quality: FilterQuality::Bicubic, ..Default::default() };
+        layer.draw_pixmap(0, 0, img.as_ref(), &pp, Transform::from_row(s, 0.0, 0.0, s, tx, ty).post_concat(tf), None);
     } else if !p.use_image {
         let parts = shapes(p, c);
         // Outlines first so they sit underneath every shape.
         if p.outline && p.outline_thick > 0 {
             for (s, _) in &parts {
-                draw(&mut layer, s, c, p.outline_color, p.outline_thick as f32);
+                draw(&mut layer, s, c, p.outline_color, p.outline_thick as f32, tf);
             }
         }
         for (s, color) in &parts {
-            draw(&mut layer, s, c, *color, 0.0);
+            draw(&mut layer, s, c, *color, 0.0, tf);
         }
     }
 
     let pp = PixmapPaint { opacity: p.opacity.clamp(0.0, 1.0), ..Default::default() };
     base.draw_pixmap(0, 0, layer.as_ref(), &pp, id, None);
-    Frame { w: size, h: size, rgba: base.take() }
+    Frame { w: px, h: px, rgba: base.take() }
 }
 
 // ----------------------------------------------------------------------- logo
@@ -385,6 +400,22 @@ mod tests {
         let f = render(&p, false);
         let c = (f.h / 2 * f.w + f.w / 2) as usize * 4;
         assert_eq!(&f.rgba[c..c + 4], &[255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn scaled_render_is_the_same_crosshair_bigger() {
+        let p = Profile::default();
+        let one = render(&p, false);
+        let two = render_scaled(&p, false, 2.0);
+        assert_eq!(two.w, one.w * 2);
+        // A pixel on the right arm at 1x is on the same arm at 2x.
+        let c = one.w / 2;
+        let x = c + p.cross_gap + 2;
+        let at = |f: &Frame, x: u32, y: u32| f.rgba[((y * f.w + x) * 4 + 3) as usize];
+        assert_eq!(at(&one, x, c), 255);
+        assert_eq!(at(&two, x * 2, c * 2), 255);
+        // The overlay itself is unchanged: scale 1 is the real size.
+        assert_eq!(render_scaled(&p, false, 1.0).rgba, one.rgba);
     }
 
     #[test]

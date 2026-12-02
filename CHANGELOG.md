@@ -1,5 +1,15 @@
 # Changelog
 
+## 2.0.2
+
+### New
+- **Quit Pinpoint** at the bottom left (and under Settings → About). It stops the crosshair and closes everything, not just the window. The tray menu item is now called *Quit Pinpoint* too.
+- **Your own preview backgrounds.** Pick a background under the preview, add colors with **+**, change one with **Edit color**, and right-click one to remove it. Pinpoint remembers them.
+- **Sharp zoom.** The zoomed preview (now 1x to 4x) is drawn at that size, so circles and corners stay smooth instead of turning into blocks. 1x matches your screen pixel for pixel, also with Windows display scaling.
+
+### Fixed
+- **The window didn't open in 2.0.0 and 2.0.1.** Starting the app showed a small white "Pinpoint" box in the top left corner instead. The overlay's hidden helper window had the same title as the main window, so Pinpoint found and showed the wrong one. Starting 2.0.2 also closes a stuck 2.0.0/2.0.1 and takes over.
+
 ## 2.0.1
 
 ### New

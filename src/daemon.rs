@@ -385,12 +385,8 @@ fn nid(hwnd: HWND, icon: HICON, tip: &str) -> NOTIFYICONDATAW {
 }
 
 fn open_settings() {
-    unsafe {
-        if let Ok(h) = FindWindowW(None, win::SETTINGS_TITLE) {
-            let _ = ShowWindow(h, SW_RESTORE);
-            let _ = SetForegroundWindow(h);
-            return;
-        }
+    if win::focus_settings() {
+        return;
     }
     if let Ok(exe) = std::env::current_exe() {
         let _ = std::process::Command::new(exe).arg("--settings").spawn();
@@ -422,7 +418,7 @@ unsafe fn show_menu(hwnd: HWND) {
     add(ID_SETTINGS, "Open Pinpoint", false);
     add(ID_AUTOSTART, "Start with Windows", win::autostart_enabled());
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-    add(ID_EXIT, "Exit", false);
+    add(ID_EXIT, "Quit Pinpoint", false);
 
     let mut pt = POINT::default();
     let _ = GetCursorPos(&mut pt);
@@ -546,8 +542,9 @@ pub fn run() {
     unsafe {
         if !win::single_instance(w!("Local\\XhCrosshairDaemon")) {
             if win::old_version_running() {
-                // Crosshair 1.x is still running. Ask it to exit and take
-                // over, so starting Pinpoint never opens the old window.
+                // An older version is still running (1.x, or 2.0.0/2.0.1 with
+                // the hidden-window bug). Ask it to exit and take over, so
+                // starting this version never opens the old window.
                 win::notify(win::MSG_QUIT);
                 for _ in 0..40 {
                     if win::ctl_hwnd().is_none() {
@@ -575,10 +572,11 @@ pub fn run() {
         let wc = WNDCLASSW { lpfnWndProc: Some(ctl_proc), hInstance: hinst, lpszClassName: win::CTL_CLASS, ..Default::default() };
         RegisterClassW(&wc);
 
+        let ctl_title = wide(win::CTL_TITLE);
         let Ok(ctl) = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             win::CTL_CLASS,
-            w!("Pinpoint"),
+            PCWSTR(ctl_title.as_ptr()),
             WS_OVERLAPPED,
             0,
             0,

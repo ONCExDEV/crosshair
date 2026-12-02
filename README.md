@@ -28,6 +28,9 @@ Tiny, free and open source. Pick a crosshair, make it yours, and it sits pixel-p
 
 Your game must run in **Borderless** or **Windowed** mode. Windows warning on first start? See [Windows warnings](#windows-warnings).
 
+> [!NOTE]
+> **Only see a small white "Pinpoint" box in the top left corner?** That was a bug in 2.0.0 and 2.0.1. Download the latest version and start it; it closes the stuck one by itself.
+
 ## What's new in 2.0
 
 | | |
@@ -55,7 +58,7 @@ Pressing **Update** inside 1.x also works: it installs version 2 in place of the
 
 ## Features
 
-- 🎯 **Build any crosshair by clicking.** Lines, dot, circle, square, corners, arrow, or your own PNG. Click the parts you want, then drag a few sliders. The preview updates live, with zoom and five backgrounds.
+- 🎯 **Build any crosshair by clicking.** Lines, dot, circle, square, corners, arrow, or your own PNG. Click the parts you want, then drag a few sliders. The preview updates live, with smooth zoom up to 4x and background colors you choose yourself.
 - 🖼️ **20 ready-made crosshairs.** Press **+ Add** and pick one from the gallery.
 - 🔗 **Share codes, and Valorant codes too.** Copy a code and send it to a friend. Paste a Valorant crosshair code (`0;P;...`) and Pinpoint recreates it.
 - 🎨 **Colors that stay visible.** One-click colors, any custom color, see-through, an outline, and a separate color for the dot.
@@ -134,6 +137,8 @@ You don't have to take our word for it. Every release is built by [GitHub Action
 | **Move it** | **Position → Move crosshair** or `Ctrl + Alt + F3`. Drag it or use the arrow keys, then `Enter` to save or `Esc` to cancel. |
 | **Undo / redo** | `Ctrl + Z` / `Ctrl + Y`, or the buttons at the top. |
 | **More options** | Right-click a crosshair in the list, or press **More**: rename, duplicate, copy share code, reorder, delete. |
+| **Preview background** | Click a color under the preview. **+** adds one, **Edit color** changes it, right-click removes it. |
+| **Close completely** | **Quit Pinpoint** at the bottom left, or right-click the tray icon → **Quit Pinpoint**. Closing the window with ✕ keeps the crosshair running. |
 
 ### A crosshair per game
 
@@ -174,7 +179,7 @@ Did your browser save the new version under another name, like `Pinpoint (1).exe
 Your crosshairs are stored in `%APPDATA%\Pinpoint\config.toml` and saved the moment you change something. Open the folder from **Settings → About → Settings folder**. To remove Pinpoint:
 
 1. In **Settings → Opening Pinpoint**, turn off **Start with Windows** and both shortcuts.
-2. Right-click the tray icon → **Exit**.
+2. Press **Quit Pinpoint** (bottom left of the window).
 3. Delete the `.exe` and the `%APPDATA%\Pinpoint` folder (and `%APPDATA%\Crosshair` if you used 1.x).
 
 <details>

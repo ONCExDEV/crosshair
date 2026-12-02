@@ -23,7 +23,11 @@ pub const MSG_QUIT: u32 = WM_APP + 6;
 
 /// Kept from 1.x so an old version can still ask this one to quit.
 pub const CTL_CLASS: PCWSTR = w!("XhCtl");
-pub const SETTINGS_TITLE: PCWSTR = w!("Pinpoint");
+/// Title of the overlay's hidden control window. It must differ from the
+/// settings window title: 2.0.0 and 2.0.1 used "Pinpoint" for both, so the
+/// search for the settings window found the hidden window and showed it.
+pub const CTL_TITLE: &str = "Pinpoint overlay";
+pub const SETTINGS_TITLE: &str = "Pinpoint";
 
 pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
@@ -158,13 +162,40 @@ pub fn ctl_hwnd() -> Option<HWND> {
     found
 }
 
-/// True when the running overlay is version 1.x (its control window was
-/// titled "Crosshair"; 2.x uses "Pinpoint").
-pub fn old_version_running() -> bool {
-    let Some(h) = ctl_hwnd() else { return false };
-    let mut buf = [0u16; 32];
+fn window_text(h: HWND) -> String {
+    let mut buf = [0u16; 64];
     let n = unsafe { GetWindowTextW(h, &mut buf) };
-    n > 0 && String::from_utf16_lossy(&buf[..n as usize]) == "Crosshair"
+    String::from_utf16_lossy(&buf[..n.max(0) as usize])
+}
+
+fn class_name(h: HWND) -> String {
+    let mut buf = [0u16; 64];
+    let n = unsafe { GetClassNameW(h, &mut buf) };
+    String::from_utf16_lossy(&buf[..n.max(0) as usize])
+}
+
+/// True when the running overlay is an older version: 1.x ("Crosshair") or
+/// 2.0.0/2.0.1 ("Pinpoint", which had the hidden-window bug).
+pub fn old_version_running() -> bool {
+    ctl_hwnd().map(|h| window_text(h) != CTL_TITLE).unwrap_or(false)
+}
+
+/// The settings window, if it is open. Only real settings windows count,
+/// never the overlay's own hidden windows.
+pub fn settings_hwnd() -> Option<HWND> {
+    unsafe extern "system" fn cb(hwnd: HWND, lp: LPARAM) -> BOOL {
+        let class = class_name(hwnd);
+        if window_text(hwnd) == SETTINGS_TITLE && class != "XhCtl" && class != "XhOverlay" {
+            *(lp.0 as *mut Option<HWND>) = Some(hwnd);
+            return FALSE;
+        }
+        TRUE
+    }
+    let mut found: Option<HWND> = None;
+    unsafe {
+        let _ = EnumWindows(Some(cb), LPARAM(&mut found as *mut _ as isize));
+    }
+    found
 }
 
 /// Post a message to the running daemon. Returns false if it is not running.
@@ -185,12 +216,15 @@ pub fn single_instance(name: PCWSTR) -> bool {
     }
 }
 
-pub fn focus_settings() {
-    unsafe {
-        if let Ok(h) = FindWindowW(None, SETTINGS_TITLE) {
+/// Brings the settings window to the front. Returns false if it isn't open.
+pub fn focus_settings() -> bool {
+    match settings_hwnd() {
+        Some(h) => unsafe {
             let _ = ShowWindow(h, SW_RESTORE);
             let _ = SetForegroundWindow(h);
-        }
+            true
+        },
+        None => false,
     }
 }
 

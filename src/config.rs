@@ -305,6 +305,13 @@ pub struct Config {
     pub welcome_done: bool,
     /// The user has answered the "add shortcuts?" question once.
     pub shortcuts_asked: bool,
+    /// Background colors offered under the preview. The user can add,
+    /// change and remove them.
+    pub preview_colors: Vec<[u8; 3]>,
+    /// Which of `preview_colors` the preview uses.
+    pub preview_color: usize,
+    /// Use the half light, half dark background instead.
+    pub preview_split: bool,
     pub hotkeys: Hotkeys,
     pub profiles: Vec<Profile>,
 }
@@ -321,10 +328,20 @@ impl Default for Config {
             check_updates: true,
             welcome_done: false,
             shortcuts_asked: false,
+            preview_colors: default_preview_colors(),
+            preview_color: 0,
+            preview_split: false,
             hotkeys: Hotkeys::default(),
             profiles: default_profiles(),
         }
     }
+}
+
+pub const MAX_PREVIEW_COLORS: usize = 12;
+
+/// Dark, light, grass and sky.
+pub fn default_preview_colors() -> Vec<[u8; 3]> {
+    vec![[22, 24, 28], [214, 218, 224], [52, 92, 60], [96, 140, 184]]
 }
 
 fn appdata() -> PathBuf {
@@ -369,6 +386,11 @@ impl Config {
         if self.profiles.is_empty() {
             self.profiles = default_profiles();
         }
+        if self.preview_colors.is_empty() {
+            self.preview_colors = default_preview_colors();
+        }
+        self.preview_colors.truncate(MAX_PREVIEW_COLORS);
+        self.preview_color = self.preview_color.min(self.preview_colors.len() - 1);
         for p in &mut self.profiles {
             p.sanitize();
         }

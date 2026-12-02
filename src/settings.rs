@@ -47,14 +47,9 @@ const SWATCHES: [(&str, [u8; 3]); 9] = [
     ("Purple", [150, 100, 255]),
 ];
 
-/// Preview backgrounds. `None` is the half light, half dark one.
-const BGS: [(&str, Option<Color32>); 5] = [
-    ("Dark", Some(Color32::from_rgb(22, 24, 28))),
-    ("Light", Some(Color32::from_rgb(214, 218, 224))),
-    ("Grass", Some(Color32::from_rgb(52, 92, 60))),
-    ("Sky", Some(Color32::from_rgb(96, 140, 184))),
-    ("Half light, half dark", None),
-];
+/// The two halves of the "half light, half dark" preview background.
+const SPLIT_LIGHT: Color32 = Color32::from_rgb(214, 218, 224);
+const SPLIT_DARK: Color32 = Color32::from_rgb(22, 24, 28);
 
 fn bold_family() -> FontFamily {
     FontFamily::Name("bold".into())
@@ -172,7 +167,6 @@ struct App {
     preview: Option<egui::TextureHandle>,
     preview_key: String,
     thumbs: HashMap<String, egui::TextureHandle>,
-    bg: usize,
     zoom: u32,
 
     running: Vec<String>,
@@ -223,8 +217,8 @@ fn arg(name: &str) -> Option<String> {
 }
 
 fn texture_options() -> egui::TextureOptions {
-    // Crisp pixels when zoomed in, smooth when a big crosshair is shrunk.
-    egui::TextureOptions { magnification: egui::TextureFilter::Nearest, minification: egui::TextureFilter::Linear, ..Default::default() }
+    // Thumbnails are drawn bigger than shown, so they are only ever shrunk.
+    egui::TextureOptions::LINEAR
 }
 
 fn frame_image(f: &render::Frame) -> egui::ColorImage {
@@ -253,7 +247,6 @@ impl App {
             preview: None,
             preview_key: String::new(),
             thumbs: HashMap::new(),
-            bg: 0,
             zoom: 2,
             running: win::running_apps(),
             new_game: String::new(),
@@ -302,8 +295,16 @@ impl App {
         if let Some(n) = arg("--sel").and_then(|s| s.parse::<usize>().ok()) {
             app.sel = n.min(app.cfg.profiles.len() - 1);
         }
+        if let Some(z) = arg("--zoom").and_then(|s| s.parse::<u32>().ok()) {
+            app.zoom = z.clamp(1, 4);
+        }
         if let Some(n) = arg("--bg").and_then(|s| s.parse::<usize>().ok()) {
-            app.bg = n.min(BGS.len() - 1);
+            if n < app.cfg.preview_colors.len() {
+                app.cfg.preview_color = n;
+                app.cfg.preview_split = false;
+            } else {
+                app.cfg.preview_split = true;
+            }
         }
         app
     }
@@ -511,30 +512,38 @@ impl App {
 
     // ---------------------------------------------------------- textures
 
+    /// The preview is drawn at zoom x screen scale in real screen pixels, so
+    /// it is shown 1:1: smooth when zoomed in, pixel-exact at 1x.
     fn update_preview(&mut self, ctx: &egui::Context) {
         let p = &self.cfg.profiles[self.sel];
-        let key = format!("{p:?}");
+        let scale = self.zoom as f32 * ctx.pixels_per_point();
+        let key = format!("{p:?}@{scale}");
         if key == self.preview_key && self.preview.is_some() {
             return;
         }
-        let img = frame_image(&render::render(p, false));
+        let img = frame_image(&render::render_scaled(p, false, scale));
+        let opts = egui::TextureOptions::NEAREST;
         match &mut self.preview {
-            Some(t) => t.set(img, texture_options()),
-            None => self.preview = Some(ctx.load_texture("preview", img, texture_options())),
+            Some(t) => t.set(img, opts),
+            None => self.preview = Some(ctx.load_texture("preview", img, opts)),
         }
         self.preview_key = key;
     }
 
+    /// A small picture of a crosshair. Returns the texture and its size in
+    /// points at 1x. It is drawn at twice the screen scale so it stays
+    /// smooth when shown at 2x.
     fn thumb(&mut self, ctx: &egui::Context, p: &Profile) -> (egui::TextureId, egui::Vec2) {
         let mut q = p.clone();
         q.name.clear();
         q.games.clear();
-        let key = format!("{q:?}");
+        let scale = 2.0 * ctx.pixels_per_point();
+        let key = format!("{q:?}@{scale}");
         if self.thumbs.len() > 300 {
             self.thumbs.clear();
         }
-        let t = self.thumbs.entry(key).or_insert_with(|| ctx.load_texture("thumb", frame_image(&render::render(&q, false)), texture_options()));
-        (t.id(), t.size_vec2())
+        let t = self.thumbs.entry(key).or_insert_with(|| ctx.load_texture("thumb", frame_image(&render::render_scaled(&q, false, scale)), texture_options()));
+        (t.id(), t.size_vec2() / scale)
     }
 
     // ---------------------------------------------------------- actions
@@ -664,7 +673,7 @@ impl App {
         });
         ui.add_space(6.0);
 
-        let bottom_space = 74.0;
+        let bottom_space = 118.0;
         let list_h = (ui.available_height() - bottom_space).max(80.0);
         let mut action: Option<(usize, Act)> = None;
         egui::ScrollArea::vertical().max_height(list_h).auto_shrink([false, true]).show(ui, |ui| {
@@ -696,77 +705,130 @@ impl App {
         ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
             ui.label(RichText::new(format!("Version {}", env!("CARGO_PKG_VERSION"))).size(11.5).color(MUTED));
             ui.add_space(2.0);
+            if quit_row(ui).clicked() {
+                self.quit(ui.ctx());
+            }
             if nav_row(ui, "Settings", self.page == Page::Settings).clicked() {
                 self.page = Page::Settings;
             }
         });
     }
 
+    /// Closes everything: the crosshair, the tray icon and this window.
+    fn quit(&mut self, ctx: &egui::Context) {
+        if self.dirty_since.is_some() {
+            self.commit();
+        }
+        win::notify(win::MSG_QUIT);
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
     // ---------------------------------------------------------- crosshair page
 
-    fn preview(&mut self, ui: &mut Ui) {
+    fn preview(&mut self, ui: &mut Ui, changed: &mut bool) {
         self.update_preview(ui.ctx());
-        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 210.0), Sense::hover());
+        let ppp = ui.ctx().pixels_per_point();
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 196.0), Sense::hover());
         let painter = ui.painter_at(rect);
         let r = 12.0;
-        match BGS[self.bg].1 {
-            Some(c) => {
-                painter.rect_filled(rect, r, c);
-            }
-            None => {
-                let (left, right) = rect.split_left_right_at_fraction(0.5);
-                painter.rect_filled(left, egui::Rounding { nw: r, sw: r, ne: 0.0, se: 0.0 }, BGS[1].1.unwrap_or(Color32::WHITE));
-                painter.rect_filled(right, egui::Rounding { nw: 0.0, sw: 0.0, ne: r, se: r }, BGS[0].1.unwrap_or(Color32::BLACK));
-            }
+        if self.cfg.preview_split {
+            let (left, right) = rect.split_left_right_at_fraction(0.5);
+            painter.rect_filled(left, egui::Rounding { nw: r, sw: r, ne: 0.0, se: 0.0 }, SPLIT_LIGHT);
+            painter.rect_filled(right, egui::Rounding { nw: 0.0, sw: 0.0, ne: r, se: r }, SPLIT_DARK);
+        } else {
+            let c = self.cfg.preview_colors[self.cfg.preview_color];
+            painter.rect_filled(rect, r, Color32::from_rgb(c[0], c[1], c[2]));
         }
         painter.rect_stroke(rect, r, Stroke::new(1.0_f32, BORDER));
         if let Some(t) = &self.preview {
-            let s = t.size_vec2() * self.zoom as f32;
-            // Snap to whole pixels so the preview stays sharp.
-            let min = (rect.center() - s / 2.0).round();
+            // The texture is drawn at zoom x screen scale, in real screen
+            // pixels, so it is shown 1:1 and never blown up.
+            let s = t.size_vec2() / ppp;
+            let c = rect.center() - s / 2.0;
+            let min = pos2((c.x * ppp).round() / ppp, (c.y * ppp).round() / ppp);
             let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
             painter.image(t.id(), Rect::from_min_size(min, s), uv, Color32::WHITE);
         }
 
-        let light = matches!(self.bg, 1);
-        let chip_fill = if light { Color32::from_rgba_unmultiplied(30, 32, 40, 200) } else { Color32::from_rgba_unmultiplied(0, 0, 0, 140) };
-
-        // Background picker, bottom left.
-        let y = rect.bottom() - 18.0;
-        for (i, (name, col)) in BGS.iter().enumerate() {
-            let c = pos2(rect.left() + 20.0 + i as f32 * 24.0, y);
-            let hit = Rect::from_center_size(c, vec2(22.0, 22.0));
-            let resp = ui.interact(hit, ui.id().with(("bg", i)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(format!("Background: {name}"));
-            match col {
-                Some(col) => {
-                    painter.circle_filled(c, 7.0, *col);
+        // Background colors and zoom, under the preview.
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.label(RichText::new("Background").size(13.0).color(MUTED));
+            ui.add_space(2.0);
+            let n = self.cfg.preview_colors.len();
+            let mut select: Option<Option<usize>> = None;
+            let mut remove: Option<usize> = None;
+            for i in 0..n {
+                let [cr, cg, cb] = self.cfg.preview_colors[i];
+                let selected = !self.cfg.preview_split && self.cfg.preview_color == i;
+                let resp = swatch(ui, Color32::from_rgb(cr, cg, cb), selected, 24.0).on_hover_text("Click to use it. Right-click to remove it.");
+                if resp.clicked() {
+                    select = Some(Some(i));
                 }
-                None => {
-                    painter.circle_filled(c, 7.0, BGS[0].1.unwrap_or(Color32::BLACK));
-                    let half = Rect::from_min_max(pos2(c.x - 7.0, c.y - 7.0), pos2(c.x, c.y + 7.0));
-                    painter.with_clip_rect(half).circle_filled(c, 7.0, BGS[1].1.unwrap_or(Color32::WHITE));
+                resp.context_menu(|ui| {
+                    if ui.add_enabled(n > 1, egui::Button::new(RichText::new("Remove this color").color(DANGER))).on_disabled_hover_text("Keep at least one color").clicked() {
+                        remove = Some(i);
+                        ui.close_menu();
+                    }
+                });
+            }
+            if split_swatch(ui, self.cfg.preview_split).on_hover_text("Half light, half dark: check both at once").clicked() {
+                select = Some(None);
+            }
+            let can_add = n < config::MAX_PREVIEW_COLORS;
+            let add = egui::Button::new(RichText::new("+").size(16.0)).rounding(12.0).min_size(vec2(24.0, 24.0));
+            if ui.add_enabled(can_add, add).on_hover_text("Add a background color").on_disabled_hover_text("That's the maximum").clicked() {
+                // Start from the color in use, so the picker opens somewhere sensible.
+                let base = if self.cfg.preview_split { [128, 128, 128] } else { self.cfg.preview_colors[self.cfg.preview_color] };
+                self.cfg.preview_colors.push(base);
+                select = Some(Some(self.cfg.preview_colors.len() - 1));
+                self.toast("Color added. Pick its color with the button next to +.");
+            }
+            if !self.cfg.preview_split {
+                let i = self.cfg.preview_color;
+                ui.add_space(4.0);
+                ui.label(RichText::new("Edit color").size(13.0).color(MUTED));
+                if egui::color_picker::color_edit_button_srgb(ui, &mut self.cfg.preview_colors[i]).on_hover_text("Change this background color").changed() {
+                    *changed = true;
                 }
             }
-            let ring = if self.bg == i { Stroke::new(2.0_f32, ACCENT) } else { Stroke::new(1.0_f32, Color32::from_rgb(110, 114, 128)) };
-            painter.circle_stroke(c, 9.5, ring);
-            if resp.clicked() {
-                self.bg = i;
+            if let Some(s) = select {
+                match s {
+                    Some(i) => {
+                        self.cfg.preview_color = i;
+                        self.cfg.preview_split = false;
+                    }
+                    None => self.cfg.preview_split = true,
+                }
+                *changed = true;
             }
-        }
+            if let Some(i) = remove {
+                self.cfg.preview_colors.remove(i);
+                if self.cfg.preview_color >= i && self.cfg.preview_color > 0 {
+                    self.cfg.preview_color -= 1;
+                }
+                *changed = true;
+            }
 
-        // Zoom, bottom right.
-        let zr = Rect::from_center_size(pos2(rect.right() - 34.0, y), vec2(52.0, 24.0));
-        let tip = "Zoom in to see every pixel. 1x is the real size on your screen.";
-        let zresp = ui.interact(zr, ui.id().with("zoom"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip);
-        painter.rect_filled(zr, 7.0, chip_fill);
-        painter.text(zr.center(), Align2::CENTER_CENTER, format!("{}x zoom", self.zoom), FontId::proportional(12.0), Color32::WHITE);
-        if zresp.clicked() {
-            self.zoom = match self.zoom {
-                1 => 2,
-                2 => 4,
-                _ => 1,
-            };
-        }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                for z in [4u32, 3, 2, 1] {
+                    let sel = self.zoom == z;
+                    let b = egui::Button::new(RichText::new(format!("{z}x")).size(13.0).color(if sel { ON_ACCENT } else { SOFT_TEXT }))
+                        .fill(if sel { ACCENT } else { CARD_HI })
+                        .stroke(Stroke::NONE)
+                        .rounding(7.0)
+                        .min_size(vec2(34.0, 24.0));
+                    let tip = if z == 1 { "Real size, exactly as on your screen" } else { "Zoomed in" };
+                    if ui.add(b).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip).clicked() {
+                        self.zoom = z;
+                    }
+                }
+                ui.add_space(4.0);
+                ui.label(RichText::new("Zoom").size(13.0).color(MUTED));
+            });
+        });
     }
 
     fn crosshair_page(&mut self, ui: &mut Ui, changed: &mut bool) {
@@ -807,7 +869,7 @@ impl App {
             self.apply_action(self.sel, a, &ctx, changed);
         }
         ui.add_space(8.0);
-        self.preview(ui);
+        self.preview(ui, changed);
         ui.add_space(12.0);
         seg(ui, &mut self.tab, &[(Tab::Shape, "Shape"), (Tab::Color, "Color"), (Tab::Position, "Position"), (Tab::Games, "Games")]);
         ui.add_space(6.0);
@@ -1215,6 +1277,7 @@ impl App {
 
             caption(ui, "About");
             let mut show_welcome = false;
+            let mut quit = false;
             card(ui, |ui| {
                 row(ui, "Settings folder", "Where your crosshairs are stored", |ui| {
                     if ui.button("Open").clicked() {
@@ -1231,9 +1294,17 @@ impl App {
                         show_welcome = true;
                     }
                 });
+                row(ui, &format!("Quit {APP_NAME}"), "Stops the crosshair and closes everything. Start it again with your shortcut or the exe.", |ui| {
+                    if ui.button(RichText::new("Quit").color(DANGER)).clicked() {
+                        quit = true;
+                    }
+                });
             });
             if show_welcome {
                 self.modal = Modal::Welcome;
+            }
+            if quit {
+                self.quit(ui.ctx());
             }
             ui.add_space(16.0);
         });
@@ -1624,6 +1695,25 @@ fn slider<N: egui::emath::Numeric>(ui: &mut Ui, v: &mut N, range: RangeInclusive
     ui.allocate_ui_with_layout(vec2(width, 28.0), Layout::left_to_right(Align::Center), |ui| ui.add(egui::Slider::new(v, range).suffix(suffix).trailing_fill(true)).changed()).inner
 }
 
+/// The "half light, half dark" background choice.
+fn split_swatch(ui: &mut Ui, selected: bool) -> egui::Response {
+    let size = 24.0;
+    let (r, resp) = ui.allocate_exact_size(vec2(size, size), Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let p = ui.painter();
+    let c = r.center();
+    let rad = size / 2.0 - 2.0;
+    p.circle_filled(c, rad, SPLIT_DARK);
+    p.with_clip_rect(Rect::from_min_max(pos2(c.x - rad - 1.0, c.y - rad - 1.0), pos2(c.x, c.y + rad + 1.0))).circle_filled(c, rad, SPLIT_LIGHT);
+    p.circle_stroke(c, rad, Stroke::new(1.0_f32, Color32::from_rgb(70, 72, 84)));
+    if selected {
+        p.circle_stroke(c, size / 2.0 + 1.0, Stroke::new(2.0_f32, TEXT));
+    } else if resp.hovered() {
+        p.circle_stroke(c, size / 2.0 + 1.0, Stroke::new(1.0_f32, MUTED));
+    }
+    resp
+}
+
 fn swatch(ui: &mut Ui, c: Color32, selected: bool, size: f32) -> egui::Response {
     let (r, resp) = ui.allocate_exact_size(vec2(size, size), Sense::click());
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -1803,6 +1893,34 @@ fn nav_row(ui: &mut Ui, text: &str, selected: bool) -> egui::Response {
     }
     painter.circle_stroke(c, 5.0, Stroke::new(2.0_f32, col));
     painter.text(rect.left_center() + vec2(36.0, 0.0), Align2::LEFT_CENTER, text, FontId::proportional(14.5), col);
+    resp
+}
+
+/// "Quit Pinpoint": a power symbol in red, so it doesn't look like Settings.
+fn quit_row(ui: &mut Ui) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(format!("Stop the crosshair and close {APP_NAME} completely"));
+    let painter = ui.painter();
+    if resp.hovered() {
+        painter.rect_filled(rect, 10.0, Color32::from_rgb(52, 26, 28));
+    }
+    let col = if resp.hovered() { Color32::from_rgb(255, 150, 150) } else { DANGER };
+    let c = rect.left_center() + vec2(18.0, 0.0);
+    // Power symbol: an open ring with a line through the gap.
+    let s = Stroke::new(2.0_f32, col);
+    let rad = 6.5;
+    // From 130° round the bottom to 410°, leaving a gap at the top (90°).
+    let steps = 24;
+    let pts: Vec<Pos2> = (0..=steps)
+        .map(|k| {
+            let deg = 130.0 + 280.0 * k as f32 / steps as f32;
+            let a = deg.to_radians();
+            c + vec2(a.cos() * rad, -a.sin() * rad)
+        })
+        .collect();
+    painter.add(egui::Shape::line(pts, s));
+    painter.line_segment([c + vec2(0.0, -8.5), c + vec2(0.0, -1.5)], s);
+    painter.text(rect.left_center() + vec2(36.0, 0.0), Align2::LEFT_CENTER, format!("Quit {APP_NAME}"), FontId::proportional(14.5), col);
     resp
 }
 
