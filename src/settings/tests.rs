@@ -29,6 +29,9 @@ impl Robot {
         app.cfg = Config { check_updates: false, welcome_done: true, shortcuts_asked: true, ..Config::default() };
         app.sel = 0;
         app.page = page;
+        // All tests share one settings file. Never reload it, or a slow
+        // computer picks up the drawing of another test halfway.
+        app.last_poll = Instant::now() + Duration::from_secs(24 * 3600);
         app.modal = Modal::None;
         let mut r = Self { ctx, app, time: 1.0, mods: Modifiers::NONE, copied: String::new() };
         r.frames(3);
