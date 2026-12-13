@@ -1,6 +1,6 @@
 [package]
 name = "pinpoint"
-version = "2.0.2"
+version = "2.1.0"
 edition = "2021"
 description = "Pinpoint: a tiny, injection-free crosshair overlay for Windows"
 license = "MIT"
@@ -53,3 +53,14 @@ lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = true
+
+# Drawing is the only heavy work in the app, so it is built for speed. The
+# rest is built for size.
+[profile.release.package.tiny-skia]
+opt-level = 3
+
+[profile.release.package.tiny-skia-path]
+opt-level = 3
+
+[profile.dev.package."*"]
+opt-level = 1

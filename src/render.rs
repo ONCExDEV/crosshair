@@ -1,6 +1,7 @@
 //! Software renderer. The crosshair is drawn once per change into a small
 //! bitmap; there is no render loop.
 
+use crate::art::{self, Cap, Gradient, Join, Layer, Style};
 use crate::config::Profile;
 use tiny_skia::*;
 
@@ -22,17 +23,6 @@ impl Frame {
     }
 }
 
-type R = (f32, f32, f32, f32);
-
-/// One drawable part of a crosshair. Every part can be drawn plain or grown
-/// by the outline width.
-enum Shape {
-    Rects { rects: Vec<R>, tf: Transform, aa: bool },
-    Stroked { path: Path, width: f32, tf: Transform },
-    Disc { r: f32 },
-    Ring { r: f32, width: f32 },
-}
-
 fn load_image(p: &Profile) -> Option<Pixmap> {
     if !p.use_image || p.image_path.is_empty() {
         return None;
@@ -40,55 +30,13 @@ fn load_image(p: &Profile) -> Option<Pixmap> {
     Pixmap::load_png(&p.image_path).ok()
 }
 
-fn outline_px(p: &Profile) -> u32 {
-    if p.outline { p.outline_thick } else { 0 }
-}
-
-/// Distance from the center to the far end of a rotated square-ish shape.
-fn reach(half: f32, rotation: f32) -> f32 {
-    if rotation % 90.0 == 0.0 { half } else { half * 1.42 }
-}
-
-fn extent(p: &Profile, img: &Option<Pixmap>) -> f32 {
-    if p.use_image {
-        return img
-            .as_ref()
-            .map(|i| i.width().max(i.height()) as f32 * p.image_scale / 2.0)
-            .unwrap_or(0.0);
-    }
-    let o = outline_px(p) as f32;
-    let mut e: f32 = 0.0;
-    if p.cross {
-        let len = if p.cross_split { p.cross_len.max(p.cross_len_v) } else { p.cross_len };
-        e = e.max((p.cross_gap + len) as f32 + o + p.cross_thick as f32);
-    }
-    if p.dot {
-        e = e.max(p.dot_size as f32 / 2.0 + o + 1.0);
-    }
-    if p.circle {
-        e = e.max(p.circle_radius as f32 + p.circle_thick as f32 / 2.0 + o + 1.0);
-    }
-    if p.square {
-        e = e.max(reach(p.square_size as f32 / 2.0, p.square_rotation) + o + 1.0);
-    }
-    if p.brackets {
-        e = e.max(reach(p.brackets_size as f32 / 2.0, p.brackets_rotation) + p.brackets_thick as f32 + o + 1.0);
-    }
-    if p.chevron {
-        e = e.max((p.chevron_offset + p.chevron_size) as f32 + p.chevron_thick as f32 + o + 1.0);
-    }
-    e
-}
-
-/// A square frame (or a filled square) centered on `c`.
-fn square_rects(c: f32, side: u32, thick: u32, filled: bool) -> Vec<R> {
-    let s = side as f32;
-    let x0 = c - (side / 2) as f32;
-    let t = (thick.min(side / 2)) as f32;
-    if filled || t * 2.0 >= s {
-        return vec![(x0, x0, s, s)];
-    }
-    vec![(x0, x0, s, t), (x0, x0 + s - t, s, t), (x0, x0 + t, t, s - 2.0 * t), (x0 + s - t, x0 + t, t, s - 2.0 * t)]
+/// Distance from the middle to the furthest pixel that gets drawn.
+fn extent(p: &Profile, layers: &[Layer], img: &Option<Pixmap>) -> f32 {
+    let image = img.as_ref().map(|i| i.width().max(i.height()) as f32 * p.image_scale / 2.0).unwrap_or(0.0);
+    let outline = if p.outline { p.outline_thick as f32 * 2.0 } else { 0.0 };
+    let glow = if p.glow { p.glow_size * 1.6 } else { 0.0 };
+    let art = layers.iter().filter(|l| !l.hidden && !l.erase).map(|l| l.reach()).fold(0.0, f32::max);
+    image.max(if art > 0.0 { art + outline.max(glow) + 1.0 } else { 0.0 })
 }
 
 fn paint(c: [u8; 4], aa: bool) -> Paint<'static> {
@@ -98,142 +46,191 @@ fn paint(c: [u8; 4], aa: bool) -> Paint<'static> {
     p
 }
 
-fn arms(c: f32, gap: f32, len: f32, len_v: f32, t: f32, t_style: bool) -> Vec<R> {
-    let lo = (t as u32 / 2) as f32;
-    // An odd thickness occupies the pixel [c, c+1), so the far arms start
-    // one pixel later to keep both gaps equal.
-    let e = (t as u32 % 2) as f32;
-    let mut v = vec![(c + e + gap, c - lo, len, t), (c - gap - len, c - lo, len, t), (c - lo, c + e + gap, t, len_v)];
-    if !t_style {
-        v.push((c - lo, c - gap - len_v, t, len_v));
+fn gradient(l: &Layer, b: Rect) -> Option<Shader<'static>> {
+    let stop = |t: f32, c: [u8; 4]| GradientStop::new(t, Color::from_rgba8(c[0], c[1], c[2], (c[3] as f32 * l.opacity) as u8));
+    let stops = match l.gradient {
+        Gradient::None => return None,
+        Gradient::Rainbow => (0..=6).map(|k| stop(k as f32 / 6.0, art::shift_hue([255, 40, 60, l.color[3]], k as f32 * 60.0))).collect(),
+        _ => vec![stop(0.0, l.color), stop(1.0, l.color2)],
+    };
+    let mid = Point::from_xy((b.left() + b.right()) / 2.0, (b.top() + b.bottom()) / 2.0);
+    let half = (b.width().max(b.height()) / 2.0).max(0.5);
+    if l.gradient == Gradient::Radial {
+        return RadialGradient::new(mid, mid, half, stops, SpreadMode::Pad, Transform::identity());
     }
-    v
+    let d = art::polar(half, l.angle);
+    LinearGradient::new(mid - d, mid + d, stops, SpreadMode::Pad, Transform::identity())
 }
 
-/// Four corner brackets with rounded corners, like [ ] around the center.
-fn brackets_path(c: f32, side: f32, arm: f32, radius: f32) -> Option<Path> {
-    let h = side / 2.0;
-    let r = radius.min(arm).min(h);
-    let mut pb = PathBuilder::new();
-    for (sx, sy) in [(-1.0_f32, -1.0_f32), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
-        let (x, y) = (c + sx * h, c + sy * h);
-        pb.move_to(x, y - sy * arm);
-        pb.line_to(x, y - sy * r);
-        pb.quad_to(x, y, x - sx * r, y);
-        pb.line_to(x - sx * arm, y);
-    }
-    pb.finish()
+/// A layer as areas to fill: the inside, the line, or both.
+struct Area {
+    path: Path,
+    rule: FillRule,
+    color: [u8; 4],
+    gradient: bool,
 }
 
-/// A "^" below the center (or a "v" above it when flipped).
-fn chevron_path(c: f32, size: f32, offset: f32, flip: bool) -> Option<Path> {
-    let y = |v: f32| if flip { 2.0 * c - v } else { v };
-    let mut pb = PathBuilder::new();
-    pb.move_to(c - size, y(c + offset + size));
-    pb.line_to(c, y(c + offset));
-    pb.line_to(c + size, y(c + offset + size));
-    pb.finish()
-}
-
-fn rotation_tf(deg: f32, c: f32) -> Transform {
-    if deg != 0.0 { Transform::from_rotate_at(deg, c, c) } else { Transform::identity() }
-}
-
-/// Draws one part. `base` scales the whole drawing (identity for the real
-/// overlay, 2x, 3x... for a zoomed preview), so a zoomed preview is drawn
-/// smooth at that size instead of being a blown-up 1x bitmap.
-fn draw(pm: &mut Pixmap, shape: &Shape, c: f32, color: [u8; 4], grow: f32, base: Transform) {
-    // Whole-number zoom keeps straight lines on exact pixels; anything else
-    // needs anti-aliasing to stay even.
-    let odd_scale = base.sx.fract() != 0.0;
-    match shape {
-        Shape::Rects { rects, tf, aa } => {
-            let paint = paint(color, *aa || odd_scale);
-            for &(x, y, w, h) in rects {
-                if w <= 0.0 || h <= 0.0 {
-                    continue;
-                }
-                if let Some(r) = Rect::from_xywh(x - grow, y - grow, w + 2.0 * grow, h + 2.0 * grow) {
-                    pm.fill_path(&PathBuilder::from_rect(r), &paint, FillRule::Winding, tf.post_concat(base), None);
-                }
-            }
-        }
-        Shape::Stroked { path, width, tf } => {
-            let stroke = Stroke { width: width + 2.0 * grow, line_join: LineJoin::Round, ..Default::default() };
-            pm.stroke_path(path, &paint(color, true), &stroke, tf.post_concat(base), None);
-        }
-        Shape::Disc { r } => {
-            let mut pb = PathBuilder::new();
-            pb.push_circle(c, c, r + grow);
-            if let Some(path) = pb.finish() {
-                pm.fill_path(&path, &paint(color, true), FillRule::Winding, base, None);
-            }
-        }
-        Shape::Ring { r, width } => {
-            let mut pb = PathBuilder::new();
-            pb.push_circle(c, c, *r);
-            if let Some(path) = pb.finish() {
-                let stroke = Stroke { width: width + 2.0 * grow, ..Default::default() };
-                pm.stroke_path(&path, &paint(color, true), &stroke, base, None);
-            }
-        }
-    }
-}
-
-/// Every visible part with the color it is drawn in. The dot comes last so
-/// it sits on top of the lines.
-fn shapes(p: &Profile, c: f32) -> Vec<(Shape, [u8; 4])> {
-    let id = Transform::identity();
-    let main = p.color;
+fn areas(l: &Layer, scale: f32) -> Vec<Area> {
+    let Some(path) = l.build() else { return Vec::new() };
     let mut v = Vec::new();
-    if p.cross && (p.cross_len > 0 || (p.cross_split && p.cross_len_v > 0)) {
-        let len_v = if p.cross_split { p.cross_len_v } else { p.cross_len };
-        v.push((
-            Shape::Rects {
-                rects: arms(c, p.cross_gap as f32, p.cross_len as f32, len_v as f32, p.cross_thick as f32, p.t_style),
-                tf: rotation_tf(p.rotation, c),
-                aa: p.rotation != 0.0,
+    if l.has_fill() {
+        let rule = if l.holes { FillRule::EvenOdd } else { FillRule::Winding };
+        let only = l.style == Style::Fill;
+        v.push(Area { path: path.clone(), rule, color: if only { l.color } else { l.fill_color }, gradient: only });
+    }
+    if l.has_line() {
+        let stroke = Stroke {
+            width: l.width,
+            line_cap: match l.cap {
+                Cap::Flat => LineCap::Butt,
+                Cap::Round => LineCap::Round,
+                Cap::Square => LineCap::Square,
             },
-            main,
-        ));
-    }
-    if p.square {
-        v.push((
-            Shape::Rects {
-                rects: square_rects(c, p.square_size, p.square_thick, p.square_filled),
-                tf: rotation_tf(p.square_rotation, c),
-                aa: p.square_rotation != 0.0,
-            },
-            main,
-        ));
-    }
-    if p.circle {
-        v.push((Shape::Ring { r: p.circle_radius as f32, width: p.circle_thick as f32 }, main));
-    }
-    if p.brackets {
-        if let Some(path) = brackets_path(c, p.brackets_size as f32, p.brackets_arm as f32, p.brackets_radius as f32) {
-            v.push((Shape::Stroked { path, width: p.brackets_thick as f32, tf: rotation_tf(p.brackets_rotation, c) }, main));
-        }
-    }
-    if p.chevron {
-        if let Some(path) = chevron_path(c, p.chevron_size as f32, p.chevron_offset as f32, p.chevron_flip) {
-            v.push((Shape::Stroked { path, width: p.chevron_thick as f32, tf: id }, main));
-        }
-    }
-    if p.dot {
-        let dot_color = if p.dot_own_color { p.dot_color } else { main };
-        if p.dot_round {
-            v.push((Shape::Disc { r: p.dot_size as f32 / 2.0 }, dot_color));
-        } else {
-            let lo = (p.dot_size / 2) as f32;
-            v.push((Shape::Rects { rects: vec![(c - lo, c - lo, p.dot_size as f32, p.dot_size as f32)], tf: id, aa: false }, dot_color));
+            line_join: line_join(l),
+            ..Default::default()
+        };
+        let dashed = (l.dash > 0.0).then(|| StrokeDash::new(vec![l.dash, l.dash_gap], 0.0)).flatten().and_then(|d| path.dash(&d, scale));
+        if let Some(path) = dashed.unwrap_or(path).stroke(&stroke, scale) {
+            v.push(Area { path, rule: FillRule::Winding, color: l.color, gradient: true });
         }
     }
     v
 }
 
-fn fill_rect(pm: &mut Pixmap, r: R, color: [u8; 4]) {
-    draw(pm, &Shape::Rects { rects: vec![r], tf: Transform::identity(), aa: false }, 0.0, color, 0.0, Transform::identity());
+fn line_join(l: &Layer) -> LineJoin {
+    match l.join {
+        Join::Sharp => LineJoin::Miter,
+        Join::Round => LineJoin::Round,
+        Join::Cut => LineJoin::Bevel,
+    }
+}
+
+/// One step of a box blur over the rows, written out as columns. Doing it
+/// twice blurs both directions and puts the picture back upright.
+fn blur_rows(src: &[[u8; 4]], dst: &mut [[u8; 4]], w: usize, h: usize, r: usize) {
+    let div = 2 * r as u32 + 1;
+    for y in 0..h {
+        let row = &src[y * w..(y + 1) * w];
+        let mut sum = [0u32; 4];
+        for px in &row[..r.min(w)] {
+            for c in 0..4 {
+                sum[c] += px[c] as u32;
+            }
+        }
+        for x in 0..w {
+            if let Some(px) = row.get(x + r) {
+                for c in 0..4 {
+                    sum[c] += px[c] as u32;
+                }
+            }
+            if x > r {
+                let px = &row[x - r - 1];
+                for c in 0..4 {
+                    sum[c] -= px[c] as u32;
+                }
+            }
+            dst[x * h + y] = sum.map(|s| ((s + div / 2) / div) as u8);
+        }
+    }
+}
+
+/// Three box blurs look the same as a Gaussian blur, at a fixed cost per pixel.
+fn blur(pm: &mut Pixmap, radius: f32, strength: f32) {
+    let (w, h) = (pm.width() as usize, pm.height() as usize);
+    let r = (radius.round() as usize).max(1);
+    let mut a: Vec<[u8; 4]> = pm.data().chunks_exact(4).map(|p| [p[0], p[1], p[2], p[3]]).collect();
+    let mut b = vec![[0u8; 4]; a.len()];
+    for _ in 0..3 {
+        blur_rows(&a, &mut b, w, h, r);
+        blur_rows(&b, &mut a, h, w, r);
+    }
+    for (out, px) in pm.data_mut().chunks_exact_mut(4).zip(&a) {
+        // Keep the color when brightening would go past fully opaque.
+        let gain = if px[3] > 0 { strength.min(255.0 / px[3] as f32) } else { 0.0 };
+        for c in 0..4 {
+            out[c] = (px[c] as f32 * gain) as u8;
+        }
+        for c in 0..3 {
+            out[c] = out[c].min(out[3]);
+        }
+    }
+}
+
+/// Draws the layers into `target`: glow at the back, then all outlines, then
+/// the shapes, so an outline never covers another part.
+fn draw_layers(target: &mut Pixmap, p: &Profile, layers: &[Layer], tf: Transform) {
+    let (w, h) = (target.width(), target.height());
+    let scale = tf.sx;
+    // Whole-number zoom keeps straight lines on exact pixels; anything else
+    // needs soft edges to stay even.
+    let exact = [tf.sx, tf.tx, tf.ty].iter().all(|v| v.fract() == 0.0);
+    let visible: Vec<&Layer> = layers.iter().filter(|l| !l.hidden).collect();
+    let outlined = p.outline && p.outline_thick > 0 && visible.iter().any(|l| l.outline);
+    let glowing = p.glow && visible.iter().any(|l| l.glow);
+    let new = |on: bool| if on { Pixmap::new(w, h) } else { None };
+    // Zoomed in, a glow is so soft that fewer pixels are enough for it.
+    let soft = p.glow_size * scale / 2.0;
+    let k = if scale > 2.0 { (soft / 6.0).floor().clamp(1.0, 8.0) } else { 1.0 };
+    let small = tf.post_scale(1.0 / k, 1.0 / k);
+    let mut glow = if glowing { Pixmap::new((w as f32 / k).ceil() as u32, (h as f32 / k).ceil() as u32) } else { None };
+    let mut back = new(outlined);
+    let Some(mut front) = Pixmap::new(w, h) else { return };
+
+    for l in visible {
+        let aa = !(l.crisp && exact);
+        for a in areas(l, scale) {
+            if l.erase {
+                let mut cut = paint([0, 0, 0, (255.0 * l.opacity) as u8], aa);
+                cut.blend_mode = BlendMode::DestinationOut;
+                for (pm, tf) in [(Some(&mut front), tf), (back.as_mut(), tf), (glow.as_mut(), small)] {
+                    if let Some(pm) = pm {
+                        pm.fill_path(&a.path, &cut, a.rule, tf, None);
+                    }
+                }
+                continue;
+            }
+            let mut color = a.color;
+            color[3] = (color[3] as f32 * l.opacity).round() as u8;
+            let mut ink = paint(color, aa);
+            if a.gradient {
+                if let Some(s) = gradient(l, a.path.bounds()) {
+                    ink.shader = s;
+                }
+            }
+            if let Some(pm) = back.as_mut().filter(|_| l.outline) {
+                let [r, g, b, alpha] = p.outline_color;
+                let edge = paint([r, g, b, (alpha as f32 * l.opacity).round() as u8], aa);
+                let stroke = Stroke { width: p.outline_thick as f32 * 2.0, line_join: line_join(l), ..Default::default() };
+                pm.fill_path(&a.path, &edge, a.rule, tf, None);
+                if let Some(around) = a.path.stroke(&stroke, scale) {
+                    pm.fill_path(&around, &edge, FillRule::Winding, tf, None);
+                }
+            }
+            if let Some(pm) = glow.as_mut().filter(|_| l.glow) {
+                let own = p.glow_own_color.then(|| paint(p.glow_color, aa));
+                pm.fill_path(&a.path, own.as_ref().unwrap_or(&ink), a.rule, small, None);
+            }
+            front.fill_path(&a.path, &ink, a.rule, tf, None);
+        }
+    }
+
+    let (pp, id) = (PixmapPaint::default(), Transform::identity());
+    if let Some(mut pm) = glow {
+        blur(&mut pm, soft / k, p.glow_strength);
+        let smooth = PixmapPaint { quality: FilterQuality::Bilinear, ..Default::default() };
+        let (pp, up) = if k > 1.0 { (smooth, Transform::from_scale(k, k)) } else { (pp, id) };
+        target.draw_pixmap(0, 0, pm.as_ref(), &pp, up, None);
+    }
+    if let Some(pm) = back {
+        target.draw_pixmap(0, 0, pm.as_ref(), &pp, id, None);
+    }
+    target.draw_pixmap(0, 0, front.as_ref(), &pp, id, None);
+}
+
+fn fill_rect(pm: &mut Pixmap, (x, y, w, h): (f32, f32, f32, f32), color: [u8; 4]) {
+    if let Some(r) = Rect::from_xywh(x, y, w, h) {
+        pm.fill_rect(r, &paint(color, false), Transform::identity(), None);
+    }
 }
 
 /// The crosshair at its real size, pixel for pixel. Used by the overlay.
@@ -246,17 +243,14 @@ pub fn render(p: &Profile, hint: bool) -> Frame {
 pub fn render_scaled(p: &Profile, hint: bool, scale: f32) -> Frame {
     let scale = scale.clamp(0.25, 16.0);
     let img = load_image(p);
-    let mut size = ((extent(p, &img) * 2.0).ceil() as u32 + 4).clamp(8, 1024);
+    let layers = p.drawing();
+    let mut size = ((extent(p, &layers, &img) * 2.0).ceil() as u32 + 4).clamp(8, 1024);
     if hint {
         size = size.max(160);
     }
-    if size % 2 == 1 {
-        size += 1;
-    }
-    let c = (size / 2) as f32;
+    size += size % 2;
     let px = ((size as f32 * scale).round() as u32).clamp(2, 4096);
-    let tf = Transform::from_scale(scale, scale);
-
+    let c = size as f32 / 2.0 * scale;
     let mut base = Pixmap::new(px, px).expect("pixmap");
     if hint {
         // Visible drag area while repositioning.
@@ -267,34 +261,51 @@ pub fn render_scaled(p: &Profile, hint: bool, scale: f32) -> Frame {
             fill_rect(&mut base, r, white);
         }
     }
-
-    // Everything is drawn opaque into a layer, then composited once with
-    // the profile opacity so overlapping shapes never double-blend.
-    let mut layer = Pixmap::new(px, px).expect("pixmap");
-    let id = Transform::identity();
-
-    if let Some(img) = &img {
-        let s = p.image_scale;
-        let tx = c - img.width() as f32 * s / 2.0;
-        let ty = c - img.height() as f32 * s / 2.0;
-        let pp = PixmapPaint { quality: FilterQuality::Bicubic, ..Default::default() };
-        layer.draw_pixmap(0, 0, img.as_ref(), &pp, Transform::from_row(s, 0.0, 0.0, s, tx, ty).post_concat(tf), None);
-    } else if !p.use_image {
-        let parts = shapes(p, c);
-        // Outlines first so they sit underneath every shape.
-        if p.outline && p.outline_thick > 0 {
-            for (s, _) in &parts {
-                draw(&mut layer, s, c, p.outline_color, p.outline_thick as f32, tf);
-            }
-        }
-        for (s, color) in &parts {
-            draw(&mut layer, s, c, *color, 0.0, tf);
-        }
-    }
-
-    let pp = PixmapPaint { opacity: p.opacity.clamp(0.0, 1.0), ..Default::default() };
-    base.draw_pixmap(0, 0, layer.as_ref(), &pp, id, None);
+    draw_profile(&mut base, p, &layers, &img, Transform::from_row(scale, 0.0, 0.0, scale, c, c));
     Frame { w: px, h: px, rgba: base.take() }
+}
+
+/// Any part of the crosshair at any zoom: (`cx`, `cy`) is where the middle of
+/// the crosshair ends up in a picture of `w` x `h` pixels.
+pub fn render_view(p: &Profile, w: u32, h: u32, scale: f32, cx: f32, cy: f32) -> Frame {
+    let (w, h) = (w.clamp(1, 4096), h.clamp(1, 4096));
+    let mut base = Pixmap::new(w, h).expect("pixmap");
+    draw_profile(&mut base, p, &p.drawing(), &load_image(p), Transform::from_row(scale, 0.0, 0.0, scale, cx, cy));
+    Frame { w, h, rgba: base.take() }
+}
+
+/// Distance in pixels from the middle to the furthest thing drawn.
+pub fn reach(p: &Profile) -> f32 {
+    extent(p, &p.drawing(), &load_image(p))
+}
+
+pub fn save_png(p: &Profile, scale: f32, path: &std::path::Path) -> Result<(), String> {
+    let f = render_scaled(p, false, scale);
+    let size = IntSize::from_wh(f.w, f.h).ok_or("empty picture")?;
+    Pixmap::from_vec(f.rgba, size).ok_or("empty picture")?.save_png(path).map_err(|e| e.to_string())
+}
+
+/// The whole crosshair in a square picture of `px` pixels, never drawn bigger
+/// than `max_scale`.
+pub fn render_fit(p: &Profile, px: u32, max_scale: f32) -> Frame {
+    let e = extent(p, &p.drawing(), &load_image(p)).max(1.0);
+    let c = (px / 2) as f32;
+    render_view(p, px, px, (c / e).min(max_scale), c, c)
+}
+
+fn draw_profile(base: &mut Pixmap, p: &Profile, layers: &[Layer], img: &Option<Pixmap>, tf: Transform) {
+    // Everything is drawn into a layer first and then put down once with the
+    // opacity of the crosshair, so overlapping shapes never double-blend.
+    let Some(mut layer) = Pixmap::new(base.width(), base.height()) else { return };
+    if let Some(img) = img {
+        let s = p.image_scale;
+        let (x, y) = (img.width() as f32 * s / -2.0, img.height() as f32 * s / -2.0);
+        let pp = PixmapPaint { quality: FilterQuality::Bicubic, ..Default::default() };
+        layer.draw_pixmap(0, 0, img.as_ref(), &pp, Transform::from_row(s, 0.0, 0.0, s, x, y).post_concat(tf), None);
+    }
+    draw_layers(&mut layer, p, layers, tf);
+    let pp = PixmapPaint { opacity: p.opacity.clamp(0.0, 1.0), ..Default::default() };
+    base.draw_pixmap(0, 0, layer.as_ref(), &pp, Transform::identity(), None);
 }
 
 // ----------------------------------------------------------------------- logo

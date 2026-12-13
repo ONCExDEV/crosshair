@@ -11,7 +11,7 @@ Tiny, free and open source. Pick a crosshair, make it yours, and it sits pixel-p
 
 ![Release](https://img.shields.io/github/v/release/ONCExDEV/crosshair?style=flat-square&color=34E4A0&label=version)
 ![Windows](https://img.shields.io/badge/Windows-10%20%7C%2011-3B82F6?style=flat-square)
-![Size](https://img.shields.io/badge/size-~4%20MB-8B5CF6?style=flat-square)
+![Size](https://img.shields.io/badge/size-~5%20MB-8B5CF6?style=flat-square)
 ![License](https://img.shields.io/github/license/ONCExDEV/crosshair?style=flat-square&color=4ADE80)
 
 <br>
@@ -24,12 +24,26 @@ Tiny, free and open source. Pick a crosshair, make it yours, and it sits pixel-p
 
 1. **[Download `Pinpoint.exe`](https://github.com/ONCExDEV/crosshair/releases/latest/download/Pinpoint.exe)** and double-click it. Nothing to install.
 2. A crosshair appears in the middle of your screen. The welcome screen asks if you want a shortcut on your desktop and in the Start menu, so you can find Pinpoint again later.
-3. Pick another crosshair on the left, or press **+ Add** for the gallery. Close the window when you're done; Pinpoint keeps running in the tray, bottom right of your taskbar.
+3. Open the **Explorer** and pick one of 10,000 crosshairs, or draw your own in the **Editor**. Close the window when you're done; Pinpoint keeps running in the tray, bottom right of your taskbar.
 
 Your game must run in **Borderless** or **Windowed** mode. Windows warning on first start? See [Windows warnings](#windows-warnings).
 
 > [!NOTE]
 > **Only see a small white "Pinpoint" box in the top left corner?** That was a bug in 2.0.0 and 2.0.1. Download the latest version and start it; it closes the stuck one by itself.
+
+## What's new in 2.1
+
+| | |
+|---|---|
+| 🧭 **Explorer** | 10,000 different crosshairs, from a plain dot to neon hearts, scopes, flowers and pixel art. Search, filter by kind or color, save favorites. |
+| ✏️ **Editor** | Draw, bend, straighten, move and recolor every part, down to a single point. |
+| 💡 **Glow** | A soft neon light around any crosshair. |
+| ⭐ **Your own presets** | Save what you made and find it back in the Explorer. |
+
+<div align="center">
+<img src="docs/explorer.png" width="680" alt="The Explorer"><br><br>
+<img src="docs/editor.png" width="680" alt="The Editor">
+</div>
 
 ## What's new in 2.0
 
@@ -58,6 +72,8 @@ Pressing **Update** inside 1.x also works: it installs version 2 in place of the
 
 ## Features
 
+- 🧭 **10,000 crosshairs in the Explorer.** Every one is different, and every one can be opened in the editor. They are computed when you look at them, so they add almost nothing to the size of the app.
+- ✏️ **A real editor.** Pencil, lines, curves, shapes, pixel brush, eraser, fill, symmetry, layers, gradients, dashes and more. See [The editor](#the-editor).
 - 🎯 **Build any crosshair by clicking.** Lines, dot, circle, square, corners, arrow, or your own PNG. Click the parts you want, then drag a few sliders. The preview updates live, with smooth zoom up to 4x and background colors you choose yourself.
 - 🖼️ **20 ready-made crosshairs.** Press **+ Add** and pick one from the gallery.
 - 🔗 **Share codes, and Valorant codes too.** Copy a code and send it to a friend. Paste a Valorant crosshair code (`0;P;...`) and Pinpoint recreates it.
@@ -140,6 +156,22 @@ You don't have to take our word for it. Every release is built by [GitHub Action
 | **Preview background** | Click a color under the preview. **+** adds one, **Edit color** changes it, right-click removes it. |
 | **Close completely** | **Quit Pinpoint** at the bottom left, or right-click the tray icon → **Quit Pinpoint**. Closing the window with ✕ keeps the crosshair running. |
 
+### The editor
+
+Open it with **Editor** on the left, or **Open in editor** on any crosshair.
+
+| | |
+|---|---|
+| **Draw** | Pencil (`P`). Hold still at the end of a stroke and it becomes perfectly straight, or a perfect circle if you drew a loop. `Shift` keeps lines at neat angles. |
+| **Bend and straighten** | Select a line and drag the round knob in its middle, or use the **Bend** slider. **Straighten** undoes it. |
+| **Move, size, turn** | Select (`V`), then drag the shape, its corners or the round handle on top. Arrow keys nudge, `Alt` + drag copies. |
+| **Tiny details** | Points (`A`), or double-click a shape: move every point, and bend the line with its handles. |
+| **Shapes** | Line `L`, pen `B`, rectangle `R`, ellipse `O`, polygon `G`, star `S`, arc `C`, and 40 ready-made figures under **+ Shape**. |
+| **Pixels and color** | Pixel brush `X`, eraser `E`, fill `F`, pick a color `I`. |
+| **Symmetry** | Everything you draw is copied around the middle while you draw. |
+| **Look around** | Scroll to zoom, hold `Space` or use the hand `H` to move. **Pixels** shows exactly what your screen will show. |
+| **Save as** | A preset in the Explorer, a share code, or a PNG picture. |
+
 ### A crosshair per game
 
 1. Open the crosshair and go to the **Games** tab.
@@ -198,7 +230,7 @@ Your crosshairs are stored in `%APPDATA%\Pinpoint\config.toml` and saved the mom
 Install [Rust](https://rustup.rs) and the Visual Studio Build Tools ("Desktop development with C++"), then run:
 
 ```
-cargo test --lib
+cargo test
 cargo build --release
 ```
 

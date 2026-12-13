@@ -1,4 +1,6 @@
+pub mod art;
 pub mod config;
+pub mod library;
 pub mod render;
 pub mod shortcut;
 pub mod update;

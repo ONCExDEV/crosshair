@@ -2,9 +2,14 @@
 //! its memory is released when it closes. Every change is saved to the config
 //! file right away and the overlay is told to reload it.
 //!
-//! Layout: a sidebar with the on/off switch and "My crosshairs", and a main
-//! area with a live preview and four tabs (Shape, Color, Position, Games).
-//! Everything else lives under Settings.
+//! Layout: a sidebar with the on/off switch, the explorer, the editor and
+//! "My crosshairs", and a main area with a live preview and four tabs (Shape,
+//! Color, Position, Games). Everything else lives under Settings.
+
+mod editor;
+mod explorer;
+#[cfg(test)]
+mod tests;
 
 use std::collections::HashMap;
 use std::ops::RangeInclusive;
@@ -64,6 +69,8 @@ fn bold(size: f32) -> FontId {
 #[derive(PartialEq, Clone, Copy)]
 enum Page {
     Crosshair,
+    Explorer,
+    Editor,
     Settings,
 }
 
@@ -183,9 +190,16 @@ struct App {
     upd_hidden: bool,
     upd_rx: Option<mpsc::Receiver<Result<Option<String>, String>>>,
 
+    ed: editor::Editor,
+    ex: explorer::Explorer,
+
     undo: Vec<Snapshot>,
     redo: Vec<Snapshot>,
     last_edit: Option<Instant>,
+    /// Counts mouse presses, and which one the last edit belongs to.
+    press: u64,
+    edit_press: u64,
+    pressing: bool,
     pending_history: Option<History>,
 
     /// Shortcuts found on the desktop and in the Start menu, by `PLACES` index.
@@ -259,9 +273,14 @@ impl App {
             upd: Upd::Idle,
             upd_hidden: false,
             upd_rx: None,
+            ed: Default::default(),
+            ex: Default::default(),
             undo: Vec::new(),
             redo: Vec::new(),
             last_edit: None,
+            press: 0,
+            edit_press: 0,
+            pressing: false,
             pending_history: None,
             shortcuts: Default::default(),
             want_shortcut: [true, true],
@@ -275,10 +294,17 @@ impl App {
             app.spawn_check(ctx);
         }
         // Optional flags, handy for screenshots:
-        // --page settings --tab color --sel 2 --bg 2 --modal gallery
-        if arg("--page").as_deref() == Some("settings") {
-            app.page = Page::Settings;
+        // --page settings|explorer|editor --tab color --sel 2 --bg 2 --modal gallery
+        app.page = match arg("--page").as_deref() {
+            Some("settings") => Page::Settings,
+            Some("explorer") => Page::Explorer,
+            Some("editor") => Page::Editor,
+            _ => Page::Crosshair,
+        };
+        if let Some(t) = arg("--tool").and_then(|t| editor::tool_named(&t)) {
+            app.ed.tool = t;
         }
+        app.ed.show_first = arg("--layer").and_then(|n| n.parse().ok());
         app.tab = match arg("--tab").as_deref() {
             Some("color") => Tab::Color,
             Some("position") => Tab::Position,
@@ -479,12 +505,15 @@ impl App {
         (self.cfg.profiles.clone(), self.cfg.active)
     }
 
-    /// Edits that follow each other quickly (dragging a slider) become one step.
+    /// Everything that happens during one mouse press is one step. So are
+    /// edits without the mouse that follow each other quickly (typing).
     fn record(&mut self, before: Snapshot) {
         if before == self.snapshot() {
             return;
         }
-        let new_step = self.last_edit.map(|t| t.elapsed() > Duration::from_millis(700)).unwrap_or(true);
+        let paused = self.last_edit.map(|t| t.elapsed() > Duration::from_millis(700)).unwrap_or(true);
+        let new_step = self.press != self.edit_press || (paused && !self.pressing) || self.last_edit.is_none();
+        self.edit_press = self.press;
         if new_step {
             self.undo.push(before);
             if self.undo.len() > 100 {
@@ -661,11 +690,19 @@ impl App {
             });
         ui.add_space(16.0);
 
+        if nav_row(ui, "Explorer", Nav::Explorer, self.page == Page::Explorer).on_hover_text("10,000 ready-made crosshairs").clicked() {
+            self.page = Page::Explorer;
+        }
+        if nav_row(ui, "Editor", Nav::Editor, false).on_hover_text("Draw and change every detail of this crosshair").clicked() {
+            self.open_editor();
+        }
+        ui.add_space(12.0);
+
         ui.horizontal(|ui| {
             ui.label(RichText::new("MY CROSSHAIRS").size(11.0).font(bold(11.0)).color(MUTED));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let b = egui::Button::new(RichText::new("+  Add").size(13.0).color(ON_ACCENT).strong()).fill(ACCENT).stroke(Stroke::NONE).rounding(8.0).min_size(vec2(0.0, 26.0));
-                if ui.add(b).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Add a crosshair from the gallery or a code").clicked() {
+                if ui.add(b).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Add a basic crosshair or paste a code").clicked() {
                     self.modal = Modal::Gallery;
                     self.code_error.clear();
                 }
@@ -708,7 +745,7 @@ impl App {
             if quit_row(ui).clicked() {
                 self.quit(ui.ctx());
             }
-            if nav_row(ui, "Settings", self.page == Page::Settings).clicked() {
+            if nav_row(ui, "Settings", Nav::Settings, self.page == Page::Settings).clicked() {
                 self.page = Page::Settings;
             }
         });
@@ -835,9 +872,10 @@ impl App {
         let n = self.cfg.profiles.len();
         let is_active = self.cfg.active == self.sel;
         let mut action: Option<Act> = None;
+        let mut open = false;
         ui.horizontal(|ui| {
             let p = &mut self.cfg.profiles[self.sel];
-            let edit = egui::TextEdit::singleline(&mut p.name).font(bold(22.0)).frame(false).desired_width(300.0).hint_text("Name your crosshair");
+            let edit = egui::TextEdit::singleline(&mut p.name).font(bold(22.0)).frame(false).desired_width(230.0).hint_text("Name your crosshair");
             let resp = ui.add(edit).on_hover_text("Click to rename");
             *changed |= resp.changed();
             if self.focus_name {
@@ -862,11 +900,17 @@ impl App {
                 } else if primary(ui, "Show this one") {
                     action = Some(Act::Use);
                 }
+                if primary(ui, "Open in editor") {
+                    open = true;
+                }
             });
         });
         if let Some(a) = action {
             let ctx = ui.ctx().clone();
             self.apply_action(self.sel, a, &ctx, changed);
+        }
+        if open {
+            self.open_editor();
         }
         ui.add_space(8.0);
         self.preview(ui, changed);
@@ -886,6 +930,25 @@ impl App {
     }
 
     fn tab_shape(&mut self, ui: &mut Ui, changed: &mut bool) {
+        if self.cfg.profiles[self.sel].custom {
+            let mut edit = false;
+            let p = &mut self.cfg.profiles[self.sel];
+            ui.add_space(4.0);
+            part_card(ui, "Made in the editor", "This crosshair is a drawing, so you change its shape in the editor.", |ui| {
+                row(ui, "Change the drawing", &format!("{} layers", p.layers.len()), |ui| edit |= primary(ui, "Open in editor"));
+                row(ui, "Go back to simple parts", "Removes the drawing and shows the sliders again. You can undo this.", |ui| {
+                    if ui.button("Remove the drawing").clicked() {
+                        p.custom = false;
+                        p.layers.clear();
+                        *changed = true;
+                    }
+                });
+            });
+            if edit {
+                self.open_editor();
+            }
+            return;
+        }
         let p = &mut self.cfg.profiles[self.sel];
         ui.add_space(4.0);
         hint(ui, "Click the parts you want. You can combine as many as you like.");
@@ -978,9 +1041,17 @@ impl App {
     fn tab_color(&mut self, ui: &mut Ui, changed: &mut bool) {
         let p = &mut self.cfg.profiles[self.sel];
         ui.add_space(4.0);
-        part_card(ui, "Color", "", |ui| {
+        part_card(ui, "Color", if p.custom { "Gives the whole drawing one color. Use the editor to color one part." } else { "" }, |ui| {
             ui.add_space(6.0);
-            *changed |= swatch_row(ui, &mut p.color, &SWATCHES);
+            let mut c = p.color;
+            if swatch_row(ui, &mut c, &SWATCHES) {
+                if p.custom {
+                    p.recolor([c[0], c[1], c[2]]);
+                } else {
+                    p.color = c;
+                }
+                *changed = true;
+            }
             ui.add_space(4.0);
             row(ui, "See-through", "100% is fully solid", |ui| {
                 let mut pct = (p.opacity * 100.0).round() as u32;
@@ -1002,7 +1073,19 @@ impl App {
                 }
             });
         });
-        if p.dot && !p.use_image {
+        let mut glow = p.glow;
+        part_card_toggle(ui, "Glow", "A soft light around it, like a neon sign", &mut glow, changed, |ui, ch| {
+            row(ui, "Size", "", |ui| *ch |= slider(ui, &mut p.glow_size, 1.0..=20.0, " px"));
+            row(ui, "Brightness", "", |ui| *ch |= slider(ui, &mut p.glow_strength, 0.2..=4.0, "x"));
+            row(ui, "Its own color", "Off uses the color of each part", |ui| {
+                *ch |= toggle(ui, &mut p.glow_own_color);
+                if p.glow_own_color {
+                    *ch |= color_button(ui, &mut p.glow_color);
+                }
+            });
+        });
+        p.glow = glow;
+        if p.dot && !p.use_image && !p.custom {
             part_card_toggle(ui, "Different dot color", "Make the dot stand out from the rest", &mut p.dot_own_color, changed, |ui, ch| {
                 ui.add_space(6.0);
                 *ch |= swatch_row(ui, &mut p.dot_color, &SWATCHES);
@@ -1316,6 +1399,7 @@ impl App {
         let mut close = false;
         let mut add: Option<Profile> = None;
         let mut import = false;
+        let mut explore = false;
         let presets = config::presets();
         let thumbs: Vec<(egui::TextureId, egui::Vec2)> = presets.iter().map(|p| self.thumb(ctx, p)).collect();
         close |= modal(ctx, "gallery", 680.0, |ui| {
@@ -1324,6 +1408,9 @@ impl App {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui.button("Close").clicked() {
                         close = true;
+                    }
+                    if primary(ui, "Explore 10,000 more") {
+                        explore = true;
                     }
                 });
             });
@@ -1367,6 +1454,9 @@ impl App {
             self.add_profile(p, changed);
             self.modal = Modal::None;
             self.toast(format!("Added \"{name}\""));
+        } else if explore {
+            self.modal = Modal::None;
+            self.page = Page::Explorer;
         } else if import {
             self.import_code(changed);
         } else if close {
@@ -1874,7 +1964,14 @@ fn gallery_tile(ui: &mut Ui, name: &str, thumb: Option<(egui::TextureId, egui::V
     resp
 }
 
-fn nav_row(ui: &mut Ui, text: &str, selected: bool) -> egui::Response {
+#[derive(Clone, Copy, PartialEq)]
+enum Nav {
+    Explorer,
+    Editor,
+    Settings,
+}
+
+fn nav_row(ui: &mut Ui, text: &str, icon: Nav, selected: bool) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::click());
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     let painter = ui.painter();
@@ -1883,15 +1980,29 @@ fn nav_row(ui: &mut Ui, text: &str, selected: bool) -> egui::Response {
     } else if resp.hovered() {
         painter.rect_filled(rect, 10.0, Color32::from_rgb(26, 27, 34));
     }
-    // Small gear made of a ring and spokes.
     let c = rect.left_center() + vec2(18.0, 0.0);
     let col = if selected { TEXT } else { SOFT_TEXT };
-    for k in 0..8 {
-        let a = k as f32 * std::f32::consts::TAU / 8.0;
-        let d = vec2(a.cos(), a.sin());
-        painter.line_segment([c + d * 5.0, c + d * 8.0], Stroke::new(2.4_f32, col));
+    let s = Stroke::new(2.0_f32, col);
+    match icon {
+        Nav::Explorer => {
+            for (x, y) in [(-4.0, -4.0), (4.0, -4.0), (-4.0, 4.0), (4.0, 4.0)] {
+                painter.rect_filled(Rect::from_center_size(c + vec2(x, y), vec2(6.0, 6.0)), 1.5, col);
+            }
+        }
+        Nav::Editor => {
+            let v = [(-7.0, 7.0), (-5.5, 2.5), (4.5, -7.5), (7.5, -4.5), (-2.5, 5.5), (-7.0, 7.0)];
+            painter.add(egui::Shape::line(v.iter().map(|(x, y)| c + vec2(*x, *y)).collect::<Vec<_>>(), s));
+        }
+        Nav::Settings => {
+            // Small gear made of a ring and spokes.
+            for k in 0..8 {
+                let a = k as f32 * std::f32::consts::TAU / 8.0;
+                let d = vec2(a.cos(), a.sin());
+                painter.line_segment([c + d * 5.0, c + d * 8.0], Stroke::new(2.4_f32, col));
+            }
+            painter.circle_stroke(c, 5.0, s);
+        }
     }
-    painter.circle_stroke(c, 5.0, Stroke::new(2.0_f32, col));
     painter.text(rect.left_center() + vec2(36.0, 0.0), Align2::LEFT_CENTER, text, FontId::proportional(14.5), col);
     resp
 }
@@ -2159,6 +2270,12 @@ impl eframe::App for App {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.show(ctx);
+    }
+}
+
+impl App {
+    fn show(&mut self, ctx: &egui::Context) {
         self.poll_external();
         self.poll_update();
         let mut changed = false;
@@ -2188,20 +2305,29 @@ impl eframe::App for App {
             }
         }
         let before = self.snapshot();
+        let (pressed, pressing) = ctx.input(|i| (i.pointer.any_pressed(), i.pointer.any_down() || i.pointer.any_released()));
+        self.press += pressed as u64;
+        self.pressing = pressing;
 
-        egui::SidePanel::left("side")
-            .exact_width(236.0)
-            .resizable(false)
-            .frame(egui::Frame::none().fill(SIDE).stroke(Stroke::new(1.0_f32, BORDER)).inner_margin(egui::Margin::symmetric(14.0, 16.0)))
-            .show(ctx, |ui| self.sidebar(ui, &mut changed));
+        if self.page == Page::Editor {
+            // The editor uses the whole window.
+            self.editor_page(ctx, &mut changed);
+        } else {
+            egui::SidePanel::left("side")
+                .exact_width(236.0)
+                .resizable(false)
+                .frame(egui::Frame::none().fill(SIDE).stroke(Stroke::new(1.0_f32, BORDER)).inner_margin(egui::Margin::symmetric(14.0, 16.0)))
+                .show(ctx, |ui| self.sidebar(ui, &mut changed));
 
-        egui::CentralPanel::default().frame(egui::Frame::none().fill(BG).inner_margin(egui::Margin::symmetric(26.0, 18.0))).show(ctx, |ui| {
-            self.banners(ui);
-            match self.page {
-                Page::Crosshair => self.crosshair_page(ui, &mut changed),
-                Page::Settings => self.settings_page(ui, &mut changed),
-            }
-        });
+            egui::CentralPanel::default().frame(egui::Frame::none().fill(BG).inner_margin(egui::Margin::symmetric(26.0, 18.0))).show(ctx, |ui| {
+                self.banners(ui);
+                match self.page {
+                    Page::Explorer => self.explorer_page(ui, &mut changed),
+                    Page::Settings => self.settings_page(ui, &mut changed),
+                    _ => self.crosshair_page(ui, &mut changed),
+                }
+            });
+        }
 
         match self.modal {
             Modal::Gallery => self.gallery(ctx, &mut changed),
@@ -2250,7 +2376,7 @@ pub fn run() {
         egui::IconData { rgba, width: 64, height: 64 }
     };
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_title(APP_NAME).with_icon(icon).with_inner_size([960.0, 720.0]).with_min_inner_size([880.0, 680.0]),
+        viewport: egui::ViewportBuilder::default().with_title(APP_NAME).with_icon(icon).with_inner_size([1160.0, 780.0]).with_min_inner_size([980.0, 680.0]),
         renderer: eframe::Renderer::Glow,
         multisampling: 0,
         depth_buffer: 0,

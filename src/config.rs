@@ -1,5 +1,7 @@
+use crate::art::{self, pt, Contour, Join, Layer, Style};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use tiny_skia::Transform;
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 #[serde(default)]
@@ -63,6 +65,20 @@ pub struct Profile {
     pub outline_thick: u32,
     pub outline_color: [u8; 4],
 
+    /// A soft light around the whole crosshair, for a neon look.
+    pub glow: bool,
+    pub glow_size: f32,
+    /// 1 is normal, higher is brighter.
+    pub glow_strength: f32,
+    /// Glow in one fixed color instead of the color of each part.
+    pub glow_own_color: bool,
+    pub glow_color: [u8; 4],
+
+    /// Draw `layers` (made in the editor) instead of the parts above.
+    pub custom: bool,
+    #[serde(with = "art::compact", skip_serializing_if = "Vec::is_empty")]
+    pub layers: Vec<Layer>,
+
     /// 0 = primary monitor, otherwise index in the monitor list.
     pub monitor: u32,
     /// Offset in pixels from the centre of the monitor.
@@ -117,6 +133,13 @@ impl Default for Profile {
             outline: true,
             outline_thick: 1,
             outline_color: [0, 0, 0, 255],
+            glow: false,
+            glow_size: 6.0,
+            glow_strength: 1.5,
+            glow_own_color: false,
+            glow_color: [0, 229, 255, 255],
+            custom: false,
+            layers: Vec::new(),
             monitor: 0,
             offset_x: 0,
             offset_y: 0,
@@ -126,7 +149,7 @@ impl Default for Profile {
 }
 
 impl Profile {
-    fn sanitize(&mut self) {
+    pub fn sanitize(&mut self) {
         self.cross_len = self.cross_len.min(200);
         self.cross_thick = self.cross_thick.clamp(1, 40);
         self.cross_gap = self.cross_gap.min(100);
@@ -151,7 +174,110 @@ impl Profile {
         self.rotation = self.rotation.clamp(-180.0, 180.0);
         self.offset_x = self.offset_x.clamp(-8000, 8000);
         self.offset_y = self.offset_y.clamp(-8000, 8000);
+        let safe = |v: f32, lo: f32, hi: f32| if v.is_finite() { v.clamp(lo, hi) } else { lo };
+        self.glow_size = safe(self.glow_size, 0.5, 40.0);
+        self.glow_strength = safe(self.glow_strength, 0.1, 5.0);
+        art::sanitize(&mut self.layers);
         self.games.retain(|g| !g.trim().is_empty());
+    }
+
+    /// What gets drawn: the layers from the editor, or the parts of the Shape
+    /// tab as layers. This is also what the editor starts from.
+    pub fn drawing(&self) -> Vec<Layer> {
+        if self.custom {
+            self.layers.clone()
+        } else if self.use_image {
+            Vec::new()
+        } else {
+            self.parts()
+        }
+    }
+
+    fn parts(&self) -> Vec<Layer> {
+        let mut v = Vec::new();
+        let o = pt(0.0, 0.0);
+        // Straight edges that sit on whole pixels must stay perfectly sharp.
+        let turned = |mut l: Layer, deg: f32| {
+            if deg == 0.0 {
+                l.crisp = true;
+            } else {
+                l.transform(Transform::from_rotate(deg));
+            }
+            l
+        };
+        let look = Layer { color: self.color, fill_color: self.color, ..Layer::default() };
+        if self.cross {
+            // An odd thickness covers the pixel right of and below the exact
+            // middle, so the lines there start one pixel later.
+            let odd = (self.cross_thick % 2) as f32;
+            let (m, gap) = (odd / 2.0, self.cross_gap as f32);
+            let len = self.cross_len as f32;
+            let len_v = if self.cross_split { self.cross_len_v as f32 } else { len };
+            let mut lines = vec![
+                ("Right line", len, pt(odd + gap, m), pt(odd + gap + len, m)),
+                ("Left line", len, pt(-gap - len, m), pt(-gap, m)),
+                ("Bottom line", len_v, pt(m, odd + gap), pt(m, odd + gap + len_v)),
+            ];
+            if !self.t_style {
+                lines.push(("Top line", len_v, pt(m, -gap - len_v), pt(m, -gap)));
+            }
+            for (name, len, a, b) in lines {
+                if len > 0.0 {
+                    v.push(turned(Layer { width: self.cross_thick as f32, ..look.with_path(name, vec![Contour::line(a, b)]) }, self.rotation));
+                }
+            }
+        }
+        if self.square {
+            let (s, t) = (self.square_size as f32, self.square_thick as f32);
+            let a = -((self.square_size / 2) as f32);
+            let solid = self.square_filled || t * 2.0 >= s;
+            let inset = if solid { 0.0 } else { t / 2.0 };
+            let path = vec![Contour::rect(pt(a + inset, a + inset), pt(a + s - inset, a + s - inset))];
+            let style = if solid { Style::Fill } else { Style::Line };
+            v.push(turned(Layer { style, width: t, ..look.with_path("Square", path) }, self.square_rotation));
+        }
+        if self.circle {
+            v.push(Layer { width: self.circle_thick as f32, ..look.with_path("Circle", vec![Contour::circle(self.circle_radius as f32)]) });
+        }
+        if self.brackets {
+            let (h, arm) = (self.brackets_size as f32 / 2.0, self.brackets_arm as f32);
+            let path = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)]
+                .map(|(x, y): (f32, f32)| Contour::poly(&[pt(x * h, y * (h - arm)), pt(x * h, y * h), pt(x * (h - arm), y * h)], false))
+                .to_vec();
+            let mut l = Layer { width: self.brackets_thick as f32, radius: (self.brackets_radius as f32).min(h), join: Join::Round, ..look.with_path("Corners", path) };
+            l.transform(Transform::from_rotate(self.brackets_rotation));
+            v.push(l);
+        }
+        if self.chevron {
+            let (s, d) = (self.chevron_size as f32, self.chevron_offset as f32);
+            let y = if self.chevron_flip { -1.0 } else { 1.0 };
+            let path = vec![Contour::poly(&[pt(-s, y * (d + s)), pt(0.0, y * d), pt(s, y * (d + s))], false)];
+            v.push(Layer { width: self.chevron_thick as f32, join: Join::Round, ..look.with_path("Arrow", path) });
+        }
+        if self.dot {
+            let s = self.dot_size as f32;
+            let color = if self.dot_own_color { self.dot_color } else { self.color };
+            let lo = -((self.dot_size / 2) as f32);
+            let path = if self.dot_round { Contour::ellipse(o, s / 2.0, s / 2.0) } else { Contour::rect(pt(lo, lo), pt(lo + s, lo + s)) };
+            v.push(Layer { style: Style::Fill, color, crisp: !self.dot_round, ..look.with_path("Dot", vec![path]) });
+        }
+        v
+    }
+
+    /// Gives everything one color, whatever it is made of.
+    pub fn recolor(&mut self, c: [u8; 3]) {
+        let set = |x: &mut [u8; 4]| *x = [c[0], c[1], c[2], x[3]];
+        set(&mut self.color);
+        set(&mut self.glow_color);
+        self.dot_own_color = false;
+        for l in self.layers.iter_mut().filter(|l| !l.erase) {
+            set(&mut l.color);
+            set(&mut l.fill_color);
+            match l.gradient {
+                art::Gradient::Rainbow => l.gradient = art::Gradient::None,
+                _ => l.color2 = art::shift_hue(l.color, 50.0),
+            }
+        }
     }
 }
 

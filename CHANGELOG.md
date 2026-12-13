@@ -1,5 +1,18 @@
 # Changelog
 
+## 2.1.0
+
+### New
+- **Explorer** with 10,000 different crosshairs in 13 kinds: classic, dots, rings, boxes, arrows, neon, two colors, rainbow, shapes, scopes, tech, flowers and pixel art. Search by name, filter by color, show them all in your own color, shuffle, and keep favorites.
+- **Editor** to draw and change crosshairs: select, points, pencil, line, pen, rectangle, ellipse, polygon, star, arc, pixel brush, eraser, fill, color picker and hand. Hold still while drawing to make a line perfectly straight. Bend and straighten lines, change single points, and use layers, symmetry, gradients, dashes, snapping, merge, split and align.
+- **Glow** for every crosshair, in the Color tab and in the editor.
+- **My presets.** Save your own crosshairs and find them back in the Explorer.
+- Save a crosshair as a PNG picture.
+
+### Changed
+- Crosshairs are drawn by one new renderer. Straight shapes look exactly the same as before. Round and rotated shapes can differ a tiny bit at the edges, and the outline of corners and arrows now also goes around the ends of their lines.
+- The window is a bit bigger, to make room for the editor.
+
 ## 2.0.2
 
 ### New

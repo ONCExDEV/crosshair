@@ -1,0 +1,496 @@
+//! Drives the real window code with made-up mouse and keyboard input, without
+//! opening a window. Settings go to a temporary folder.
+
+use super::editor::Tool;
+use super::*;
+use egui::{Event, Key, Modifiers, PointerButton};
+use xh::art::{Contour, Layer};
+
+struct Robot {
+    ctx: egui::Context,
+    app: App,
+    time: f64,
+    mods: Modifiers,
+    copied: String,
+}
+
+impl Robot {
+    fn new(page: Page) -> Self {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            let dir = std::env::temp_dir().join(format!("pinpoint-test-{}", std::process::id()));
+            std::env::set_var("APPDATA", &dir);
+            assert!(config::dir().starts_with(&dir), "never touch the real settings");
+            Config { check_updates: false, welcome_done: true, shortcuts_asked: true, ..Config::default() }.save().unwrap();
+        });
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        let mut app = App::new(&ctx);
+        app.cfg = Config { check_updates: false, welcome_done: true, shortcuts_asked: true, ..Config::default() };
+        app.sel = 0;
+        app.page = page;
+        app.modal = Modal::None;
+        let mut r = Self { ctx, app, time: 1.0, mods: Modifiers::NONE, copied: String::new() };
+        r.frames(3);
+        r
+    }
+
+    fn step(&mut self, dt: f64, events: Vec<Event>) {
+        self.time += dt;
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1160.0, 780.0))),
+            time: Some(self.time),
+            modifiers: self.mods,
+            events,
+            focused: true,
+            ..Default::default()
+        };
+        let ctx = self.ctx.clone();
+        let out = ctx.run(input, |ctx| self.app.show(ctx));
+        if !out.platform_output.copied_text.is_empty() {
+            self.copied = out.platform_output.copied_text;
+        }
+    }
+
+    fn frames(&mut self, n: usize) {
+        for _ in 0..n {
+            self.step(0.02, vec![]);
+        }
+    }
+
+    /// Crosshair coordinates to a place in the window.
+    fn at(&self, x: f32, y: f32) -> Pos2 {
+        self.app.ed.origin + vec2(x, y) * self.app.ed.unit(self.ctx.pixels_per_point())
+    }
+
+    fn button(&self, pos: Pos2, pressed: bool) -> Event {
+        Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: self.mods }
+    }
+
+    fn down(&mut self, x: f32, y: f32) {
+        // Far apart in time, so two actions never count as a double click.
+        self.step(0.6, vec![]);
+        let p = self.at(x, y);
+        self.step(0.02, vec![Event::PointerMoved(p)]);
+        self.step(0.02, vec![self.button(p, true)]);
+    }
+
+    fn go(&mut self, x: f32, y: f32) {
+        let p = self.at(x, y);
+        self.step(0.02, vec![Event::PointerMoved(p)]);
+    }
+
+    fn up(&mut self, x: f32, y: f32) {
+        let p = self.at(x, y);
+        self.step(0.02, vec![self.button(p, false)]);
+        self.frames(1);
+    }
+
+    fn drag(&mut self, a: (f32, f32), b: (f32, f32)) {
+        self.down(a.0, a.1);
+        for k in 1..=8 {
+            let t = k as f32 / 8.0;
+            self.go(a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t);
+        }
+        self.up(b.0, b.1);
+    }
+
+    fn click(&mut self, x: f32, y: f32) {
+        self.down(x, y);
+        self.up(x, y);
+    }
+
+    fn double_click(&mut self, x: f32, y: f32) {
+        self.click(x, y);
+        let p = self.at(x, y);
+        self.step(0.05, vec![self.button(p, true)]);
+        self.step(0.05, vec![self.button(p, false)]);
+        self.frames(1);
+    }
+
+    fn key_with(&mut self, key: Key, mods: Modifiers) {
+        self.mods = mods;
+        let e = |pressed| Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: mods };
+        self.step(0.02, vec![e(true)]);
+        self.step(0.02, vec![e(false)]);
+        self.mods = Modifiers::NONE;
+        self.frames(1);
+    }
+
+    fn key(&mut self, key: Key) {
+        self.key_with(key, Modifiers::NONE);
+    }
+
+    fn layers(&self) -> Vec<Layer> {
+        self.app.cfg.profiles[self.app.sel].drawing()
+    }
+
+    /// Starts with nothing on the canvas.
+    fn empty(page: Page) -> Self {
+        let mut r = Self::new(page);
+        let p = &mut r.app.cfg.profiles[0];
+        p.custom = true;
+        p.layers = Vec::new();
+        r.frames(2);
+        r
+    }
+}
+
+const CTRL: Modifiers = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
+
+fn ends(c: &Contour) -> [(f32, f32); 2] {
+    let (a, b) = (c.nodes[0].p, c.nodes[c.nodes.len() - 1].p);
+    [(a.x, a.y), (b.x, b.y)]
+}
+
+#[test]
+fn opening_the_editor_changes_nothing() {
+    let mut r = Robot::new(Page::Editor);
+    r.frames(5);
+    assert!(!r.app.cfg.profiles[0].custom);
+    assert_eq!(r.layers().len(), 4, "the classic cross shows as four lines");
+    assert!(r.app.undo.is_empty());
+}
+
+#[test]
+fn every_drawing_tool_draws() {
+    for (key, tool, name) in [
+        (Key::L, Tool::Line, "Line"),
+        (Key::R, Tool::Rect, "Rectangle"),
+        (Key::O, Tool::Ellipse, "Circle"),
+        (Key::G, Tool::Polygon, "Polygon"),
+        (Key::S, Tool::Star, "Star"),
+        (Key::C, Tool::Arc, "Arc"),
+        (Key::P, Tool::Pencil, "Drawing"),
+        (Key::E, Tool::Eraser, "Eraser"),
+    ] {
+        let mut r = Robot::empty(Page::Editor);
+        r.key(key);
+        assert_eq!(r.app.ed.tool, tool);
+        r.drag((0.0, 0.0), (6.0, 4.0));
+        let l = r.layers();
+        assert_eq!(l.len(), 1, "{name}");
+        assert_eq!(l[0].name, name);
+        assert_eq!(r.app.ed.sel, [0], "the new shape is selected");
+    }
+}
+
+#[test]
+fn lines_snap_to_the_grid_and_shift_keeps_them_level() {
+    let mut r = Robot::empty(Page::Editor);
+    r.key(Key::L);
+    r.drag((1.2, 2.1), (8.9, 2.9));
+    assert_eq!(ends(&r.layers()[0].path[0]), [(1.0, 2.0), (9.0, 3.0)]);
+    r.mods = Modifiers::SHIFT;
+    r.drag((-14.0, 0.0), (-2.0, 1.0));
+    let [a, b] = ends(&r.layers()[1].path[0]);
+    assert!((a.1 - b.1).abs() < 1e-3, "{a:?} {b:?}");
+}
+
+#[test]
+fn holding_the_pencil_still_makes_it_straight() {
+    let wobble = |k: i32| (k as f32 * 0.5 - 5.0, (k as f32 * 0.8).sin() * 0.8);
+    let draw = |hold: bool| {
+        let mut r = Robot::empty(Page::Editor);
+        r.key(Key::P);
+        let (x, y) = wobble(0);
+        r.down(x, y);
+        for k in 1..=20 {
+            let (x, y) = wobble(k);
+            r.go(x, y);
+        }
+        if hold {
+            for _ in 0..12 {
+                r.step(0.06, vec![]);
+            }
+        }
+        let (x, y) = wobble(20);
+        r.up(x, y);
+        r.layers()[0].path[0].clone()
+    };
+    assert!(draw(false).nodes.len() > 3, "a quick line keeps its shape");
+    let held = draw(true);
+    assert_eq!(held.nodes.len(), 2);
+    assert!(held.segment(0).1, "held still: one straight line");
+}
+
+#[test]
+fn a_held_loop_becomes_a_circle() {
+    let mut r = Robot::empty(Page::Editor);
+    r.key(Key::P);
+    let spot = |k: i32| {
+        let a = (k as f32 * 12.0).to_radians();
+        let rad = 8.0 + (k % 3) as f32 * 0.3;
+        (a.cos() * rad, a.sin() * rad)
+    };
+    r.down(spot(0).0, spot(0).1);
+    for k in 1..=30 {
+        r.go(spot(k).0, spot(k).1);
+    }
+    for _ in 0..12 {
+        r.step(0.06, vec![]);
+    }
+    r.up(spot(30).0, spot(30).1);
+    let c = &r.layers()[0].path[0];
+    assert!(c.closed && c.nodes.len() == 4);
+}
+
+#[test]
+fn select_move_and_undo() {
+    let mut r = Robot::empty(Page::Editor);
+    r.key(Key::R);
+    r.drag((-10.0, -8.0), (-4.0, -3.0));
+    r.key(Key::V);
+    r.key(Key::Escape);
+    r.drag((-10.0, -6.0), (-7.0, -5.0));
+    let b = r.layers()[0].bounds();
+    assert_eq!((b.x0, b.y0), (-7.0, -7.0));
+    r.key_with(Key::Z, CTRL);
+    let b = r.layers()[0].bounds();
+    assert_eq!((b.x0, b.y0), (-10.0, -8.0), "one undo takes back one move");
+    r.key_with(Key::Z, CTRL);
+    assert!(r.layers().is_empty(), "the next one takes back the drawing");
+    r.key_with(Key::Y, CTRL);
+    r.key_with(Key::Y, CTRL);
+    assert_eq!(r.layers()[0].bounds().x0, -7.0);
+}
+
+#[test]
+fn a_click_selects_without_moving() {
+    let mut r = Robot::new(Page::Editor);
+    let before = r.layers();
+    r.click(7.0, 0.0);
+    assert_eq!(r.app.ed.sel.len(), 1);
+    assert_eq!(r.layers(), before);
+    r.click(20.0, 20.0);
+    assert!(r.app.ed.sel.is_empty(), "clicking nothing lets go");
+}
+
+#[test]
+fn bending_a_line_and_straightening_it() {
+    let mut r = Robot::empty(Page::Editor);
+    r.key(Key::L);
+    r.drag((-8.0, 4.0), (8.0, 4.0));
+    // The knob in the middle bends it.
+    r.key(Key::V);
+    r.drag((0.0, 4.0), (0.0, -3.0));
+    let c = r.layers()[0].path[0].clone();
+    assert!(!c.segment(0).1 && (c.point_on(0, 0.5).y + 3.0).abs() < 0.1, "{:?}", c.point_on(0, 0.5));
+    // Dragging it back to almost straight makes it exactly straight.
+    r.drag((0.0, -3.0), (0.0, 4.1));
+    assert!(r.layers()[0].path[0].segment(0).1);
+}
+
+#[test]
+fn points_can_be_added_moved_and_removed() {
+    let mut r = Robot::empty(Page::Editor);
+    r.key(Key::L);
+    r.drag((-8.0, 4.0), (8.0, 4.0));
+    r.key(Key::A);
+    r.double_click(2.0, 4.0);
+    assert_eq!(r.layers()[0].path[0].nodes.len(), 3);
+    r.drag((2.0, 4.0), (2.0, -4.0));
+    let n = r.layers()[0].path[0].nodes[1].p;
+    assert_eq!((n.x, n.y), (2.0, -4.0));
+    r.double_click(2.0, -4.0);
+    assert!(!r.layers()[0].path[0].nodes[1].is_corner(), "double-click makes it smooth");
+    r.click(2.0, -4.0);
+    r.key(Key::Delete);
+    assert_eq!(r.layers()[0].path[0].nodes.len(), 2);
+}
+
+#[test]
+fn curves_with_the_pen() {
+    let mut r = Robot::empty(Page::Editor);
+    r.key(Key::B);
+    r.click(-8.0, 0.0);
+    r.click(0.0, -8.0);
+    r.click(8.0, 0.0);
+    r.click(-8.0, 0.0);
+    let l = r.layers();
+    assert_eq!((l.len(), l[0].path[0].nodes.len(), l[0].path[0].closed), (1, 3, true));
+    r.click(-8.0, 8.0);
+    r.click(8.0, 8.0);
+    r.key(Key::Enter);
+    assert!(!r.layers()[1].path[0].closed);
+}
+
+#[test]
+fn resizing_and_turning() {
+    let mut r = Robot::empty(Page::Editor);
+    r.key(Key::R);
+    r.drag((-4.0, -4.0), (4.0, 4.0));
+    r.key(Key::V);
+    r.drag((4.0, 4.0), (8.0, 6.0));
+    let b = r.layers()[0].bounds();
+    assert_eq!((b.x0, b.y0, b.x1, b.y1), (-4.0, -4.0, 8.0, 6.0));
+    r.app.ed.sel = vec![0];
+    let knob = -4.0 - 26.0 / r.app.ed.unit(r.ctx.pixels_per_point());
+    r.mods = Modifiers::SHIFT;
+    r.drag((2.0, knob), (20.0, 1.0));
+    r.mods = Modifiers::NONE;
+    let b = r.layers()[0].bounds();
+    assert!((b.w() - 10.0).abs() < 0.01 && (b.h() - 12.0).abs() < 0.01, "a quarter turn swaps the sides: {b:?}");
+}
+
+#[test]
+fn copy_paste_duplicate_and_delete() {
+    let mut r = Robot::new(Page::Editor);
+    r.key_with(Key::A, CTRL);
+    assert_eq!(r.app.ed.sel.len(), 4);
+    r.step(0.02, vec![Event::Copy]);
+    let text = r.copied.clone();
+    r.step(0.02, vec![Event::Paste(text)]);
+    r.frames(1);
+    assert_eq!(r.layers().len(), 8);
+    r.key_with(Key::D, CTRL);
+    assert_eq!(r.layers().len(), 12);
+    r.key(Key::Delete);
+    assert_eq!(r.layers().len(), 8);
+    r.step(0.02, vec![Event::Paste("just some text".into())]);
+    assert_eq!(r.layers().len(), 8);
+}
+
+#[test]
+fn deleting_everything_stays_empty() {
+    let mut r = Robot::new(Page::Editor);
+    r.key_with(Key::A, CTRL);
+    r.key(Key::Delete);
+    assert!(r.layers().is_empty());
+    assert!(r.app.cfg.profiles[0].custom);
+    r.key_with(Key::Z, CTRL);
+    assert_eq!(r.layers().len(), 4);
+}
+
+#[test]
+fn merging_and_splitting() {
+    let mut r = Robot::new(Page::Editor);
+    r.key_with(Key::A, CTRL);
+    r.key_with(Key::G, CTRL);
+    assert_eq!((r.layers().len(), r.layers()[0].path.len()), (1, 4));
+    r.key_with(Key::G, Modifiers { shift: true, ..CTRL });
+    assert_eq!(r.layers().len(), 4);
+}
+
+#[test]
+fn pixels_are_drawn_and_removed() {
+    let mut r = Robot::empty(Page::Editor);
+    r.key(Key::X);
+    r.drag((0.5, 0.5), (4.5, 0.5));
+    let l = r.layers();
+    assert_eq!((l.len(), l[0].path.len()), (1, 5), "five pixels in one shape");
+    r.click(2.5, 0.5);
+    assert_eq!(r.layers()[0].path.len(), 4, "clicking a pixel removes it");
+}
+
+#[test]
+fn the_eraser_cuts_a_hole() {
+    let mut r = Robot::empty(Page::Editor);
+    r.key(Key::L);
+    r.drag((-10.0, 0.0), (10.0, 0.0));
+    let alpha = |r: &Robot| {
+        let f = render::render(&r.app.cfg.profiles[0], false);
+        f.rgba[((f.h / 2 * f.w + f.w / 2) * 4 + 3) as usize]
+    };
+    assert_eq!(alpha(&r), 255);
+    r.key(Key::E);
+    r.drag((0.0, -5.0), (0.0, 5.0));
+    assert_eq!(alpha(&r), 0);
+}
+
+#[test]
+fn locked_and_hidden_shapes_are_left_alone() {
+    let mut r = Robot::empty(Page::Editor);
+    r.key(Key::R);
+    r.drag((-5.0, -5.0), (5.0, 5.0));
+    r.key(Key::V);
+    r.app.cfg.profiles[0].layers[0].locked = true;
+    let before = r.layers();
+    r.drag((-5.0, 0.0), (3.0, 3.0));
+    r.key_with(Key::A, CTRL);
+    r.key(Key::Delete);
+    assert_eq!(r.layers(), before);
+}
+
+#[test]
+fn dragging_a_mirrored_copy_follows_the_mouse() {
+    let mut r = Robot::empty(Page::Editor);
+    r.key(Key::R);
+    r.drag((4.0, -2.0), (8.0, 2.0));
+    r.app.cfg.profiles[0].layers[0].mirror_x = true;
+    r.key(Key::V);
+    r.key(Key::Escape);
+    // Grab the copy on the left and pull it further left.
+    r.drag((-8.0, 1.0), (-11.0, 1.0));
+    let b = r.layers()[0].bounds();
+    assert_eq!((b.x0, b.x1), (7.0, 11.0));
+}
+
+#[test]
+fn the_explorer_searches_filters_and_adds() {
+    let mut r = Robot::new(Page::Explorer);
+    r.frames(10);
+    assert_eq!(r.app.ex.found(), xh::library::COUNT as usize);
+    r.app.ex.look_for("neon heart");
+    r.frames(2);
+    let n = r.app.ex.found();
+    assert!(n > 10 && n < 200, "{n}");
+    let before = r.app.cfg.profiles.len();
+    // Double-click the first tile that is on screen.
+    let p = pos2(300.0, 330.0);
+    r.step(0.5, vec![Event::PointerMoved(p)]);
+    for _ in 0..2 {
+        r.step(0.04, vec![r.button(p, true)]);
+        r.step(0.04, vec![r.button(p, false)]);
+    }
+    r.frames(2);
+    assert_eq!(r.app.cfg.profiles.len(), before + 1);
+    let added = r.app.cfg.profiles.last().unwrap();
+    assert!(added.name.contains("neon heart"), "{}", added.name);
+    assert_eq!(r.app.cfg.active, before, "it is on screen right away");
+    assert!(r.app.page == Page::Explorer, "you can keep browsing");
+}
+
+/// Random clicking and typing must never crash the editor.
+#[test]
+fn random_input_never_breaks_it() {
+    let mut r = Robot::new(Page::Editor);
+    let mut seed = 12345u64;
+    let mut dice = move |n: u64| {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (seed >> 33) % n
+    };
+    let keys = [Key::V, Key::A, Key::P, Key::L, Key::B, Key::R, Key::O, Key::G, Key::S, Key::C, Key::X, Key::E, Key::F, Key::I, Key::Delete, Key::Escape, Key::Enter, Key::ArrowUp, Key::OpenBracket, Key::CloseBracket];
+    for _ in 0..1500 {
+        let mods = [Modifiers::NONE, Modifiers::NONE, Modifiers::NONE, Modifiers::SHIFT, Modifiers::ALT, CTRL][dice(6) as usize];
+        let mut spot = || (dice(60) as f32 - 30.0, dice(50) as f32 - 25.0);
+        let (a, b) = (spot(), spot());
+        match dice(10) {
+            0..=3 => {
+                r.mods = mods;
+                r.drag(a, b);
+                r.mods = Modifiers::NONE;
+            }
+            4 => r.double_click(a.0, a.1),
+            5 => {
+                // Anywhere in the window, including the panels.
+                let p = pos2(60.0 + dice(1090) as f32, 60.0 + dice(700) as f32);
+                r.step(0.1, vec![Event::PointerMoved(p)]);
+                r.step(0.02, vec![r.button(p, true)]);
+                r.step(0.02, vec![r.button(p, false)]);
+            }
+            6 => r.key_with([Key::Z, Key::Y, Key::A, Key::D, Key::G][dice(5) as usize], CTRL),
+            _ => r.key_with(keys[dice(keys.len() as u64) as usize], if dice(8) == 0 { mods } else { Modifiers::NONE }),
+        }
+        if r.app.page != Page::Editor {
+            r.app.page = Page::Editor;
+        }
+        r.app.sel = r.app.sel.min(r.app.cfg.profiles.len() - 1);
+        if r.layers().len() > 40 {
+            r.app.cfg.profiles[r.app.sel].layers.truncate(3);
+        }
+        let mut p = r.app.cfg.profiles[r.app.sel].clone();
+        p.sanitize();
+        render::render(&p, false);
+    }
+}
