@@ -11,6 +11,21 @@ use windows::Win32::System::Registry::*;
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+use crate::sys::MonitorInfo;
+
+// Words that differ per system.
+pub const AUTOSTART: &str = "Start with Windows";
+pub const APP_MENU: &str = "Start menu";
+pub const APP_MENU_HINT: &str = "Find Pinpoint by typing its name in Start";
+pub const TRAY_HINT: &str = "Close this window when you're done. Pinpoint keeps running in the tray (the ^ arrow at the bottom right of the taskbar).";
+/// Can this system have desktop and menu shortcuts?
+pub const SHORTCUTS: bool = true;
+pub const GAME_EXAMPLE: &str = "cs2.exe";
+
+/// Regular and bold fonts for the window. Segoe UI ships with every Windows
+/// install, so it costs nothing to ship.
+pub const FONTS: &[(&str, &str)] = &[(r"C:\Windows\Fonts\segoeui.ttf", r"C:\Windows\Fonts\seguisb.ttf")];
+
 /// Messages understood by the daemon's control window.
 pub const MSG_RELOAD: u32 = WM_APP + 1;
 pub const MSG_DRAG: u32 = WM_APP + 2;
@@ -31,29 +46,6 @@ pub const SETTINGS_TITLE: &str = "Pinpoint";
 
 pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
-}
-
-pub struct MonitorInfo {
-    pub left: i32,
-    pub top: i32,
-    pub right: i32,
-    pub bottom: i32,
-    pub primary: bool,
-}
-
-impl MonitorInfo {
-    pub fn w(&self) -> i32 {
-        self.right - self.left
-    }
-    pub fn h(&self) -> i32 {
-        self.bottom - self.top
-    }
-    pub fn cx(&self) -> i32 {
-        self.left + self.w() / 2
-    }
-    pub fn cy(&self) -> i32 {
-        self.top + self.h() / 2
-    }
 }
 
 /// Monitors with the primary one first.
@@ -204,6 +196,38 @@ pub fn notify(msg: u32) -> bool {
         Some(h) => unsafe { PostMessageW(h, msg, WPARAM(0), LPARAM(0)).is_ok() },
         None => false,
     }
+}
+
+/// Is the overlay running?
+pub fn overlay_running() -> bool {
+    ctl_hwnd().is_some()
+}
+
+/// True if no other settings window is open.
+pub fn claim_settings_window() -> bool {
+    single_instance(w!("Local\\XhCrosshairSettings"))
+}
+
+/// Not needed here: `focus_settings` finds the window by itself.
+pub fn on_focus_request(_: impl Fn() + Send + 'static) {}
+
+/// Something to know about global shortcuts on this system.
+pub fn hotkey_note() -> Option<&'static str> {
+    None
+}
+
+/// How a typed program name is stored in the games list.
+pub fn game_name(typed: &str) -> String {
+    let name = typed.trim();
+    if name.to_ascii_lowercase().ends_with(".exe") {
+        name.to_string()
+    } else {
+        format!("{name}.exe")
+    }
+}
+
+pub fn open_folder(dir: &Path) {
+    let _ = std::process::Command::new("explorer").arg(dir).spawn();
 }
 
 /// True if this is the first instance with that name.

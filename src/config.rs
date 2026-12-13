@@ -401,12 +401,10 @@ pub struct Hotkeys {
 
 impl Default for Hotkeys {
     fn default() -> Self {
-        Self {
-            toggle: Hotkey::ca("F1"),
-            next: Hotkey::ca("F2"),
-            drag: Hotkey::ca("F3"),
-            settings: Hotkey::ca("F4"),
-        }
+        // Linux uses Ctrl + Alt + F1 itself to switch screens, and the F keys
+        // of a Mac change the sound and brightness.
+        let key = |f, digit| Hotkey::ca(if cfg!(windows) { f } else { digit });
+        Self { toggle: key("F1", "1"), next: key("F2", "2"), drag: key("F3", "3"), settings: key("F4", "4") }
     }
 }
 
@@ -471,15 +469,25 @@ pub fn default_preview_colors() -> Vec<[u8; 3]> {
 }
 
 fn appdata() -> PathBuf {
-    std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."))
+    if cfg!(windows) {
+        return std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
+    }
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+    if cfg!(target_os = "macos") {
+        return home.join("Library/Application Support");
+    }
+    // A relative XDG path has to be ignored.
+    let xdg = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).filter(|p| p.is_absolute());
+    xdg.unwrap_or_else(|| home.join(".config"))
 }
 
-/// `%APPDATA%\Pinpoint`. The first time, profiles from the 1.x folder
+/// `%APPDATA%\Pinpoint`, `~/.config/pinpoint` on Linux, or
+/// `~/Library/Application Support/Pinpoint` on macOS. The first time, profiles from the 1.x folder
 /// (`%APPDATA%\Crosshair`) are copied over; the old folder is left alone.
 pub fn dir() -> PathBuf {
     static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
     DIR.get_or_init(|| {
-        let new = appdata().join("Pinpoint");
+        let new = appdata().join(if cfg!(target_os = "linux") { "pinpoint" } else { "Pinpoint" });
         let old = appdata().join("Crosshair").join("config.toml");
         if !new.join("config.toml").exists() && old.exists() && std::fs::create_dir_all(&new).is_ok() {
             let _ = std::fs::copy(&old, new.join("config.toml"));
@@ -535,11 +543,17 @@ impl Config {
         std::fs::metadata(path()).and_then(|m| m.modified()).ok()
     }
 
-    /// Index of the first profile that lists this executable.
+    /// Index of the first profile that lists this executable. The same game is
+    /// `cs2` on Linux and `cs2.exe` on Windows, so `.exe` does not count.
     pub fn game_profile(&self, exe: &str) -> Option<usize> {
+        fn bare(n: &str) -> String {
+            let n = n.trim().to_ascii_lowercase();
+            n.strip_suffix(".exe").unwrap_or(&n).to_string()
+        }
+        let exe = bare(exe);
         self.profiles
             .iter()
-            .position(|p| p.games.iter().any(|g| g.trim().eq_ignore_ascii_case(exe)))
+            .position(|p| p.games.iter().any(|g| bare(g) == exe))
     }
 
     pub fn has_games(&self) -> bool {
@@ -555,6 +569,7 @@ pub fn key_names() -> Vec<String> {
     v
 }
 
+/// Windows key code.
 pub fn vk(name: &str) -> Option<u32> {
     match name {
         "Insert" => Some(0x2D),

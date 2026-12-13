@@ -17,10 +17,9 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime};
 
 use eframe::egui::{self, pos2, vec2, Align, Align2, Color32, FontFamily, FontId, Layout, Pos2, Rect, RichText, Sense, Stroke, TextStyle, Ui};
-use windows::core::w;
 use xh::config::{self, Config, Hotkey, Hotkeys, Profile};
 use xh::shortcut::{self, Place, PLACES};
-use xh::{render, update, win, APP_NAME};
+use xh::{render, sys, update, APP_NAME};
 
 // ---------------------------------------------------------------------- theme
 
@@ -95,7 +94,8 @@ enum Upd {
     Idle,
     Checking,
     Latest,
-    Available(String),
+    Installing,
+    Available(update::Release),
     Failed(String),
 }
 
@@ -180,7 +180,7 @@ struct App {
     new_game: String,
     code_text: String,
     code_error: String,
-    mons: Vec<win::MonitorInfo>,
+    mons: Vec<sys::MonitorInfo>,
     /// Title of the shortcut row that is waiting for a key press.
     listening: Option<String>,
     focus_name: bool,
@@ -188,7 +188,9 @@ struct App {
 
     upd: Upd,
     upd_hidden: bool,
-    upd_rx: Option<mpsc::Receiver<Result<Option<String>, String>>>,
+    upd_rx: Option<mpsc::Receiver<Result<Option<update::Release>, String>>>,
+    install_rx: Option<(update::Release, mpsc::Receiver<Result<std::path::PathBuf, String>>)>,
+    upd_error: Option<String>,
 
     ed: editor::Editor,
     ex: explorer::Explorer,
@@ -255,24 +257,26 @@ impl App {
             dirty_since: None,
             last_mtime: Config::mtime(),
             last_poll: Instant::now(),
-            daemon_running: win::ctl_hwnd().is_some(),
-            autostart: win::autostart_enabled(),
+            daemon_running: sys::overlay_running(),
+            autostart: sys::autostart_enabled(),
             logo: ctx.load_texture("logo", img, egui::TextureOptions::LINEAR),
             preview: None,
             preview_key: String::new(),
             thumbs: HashMap::new(),
             zoom: 2,
-            running: win::running_apps(),
+            running: sys::running_apps(),
             new_game: String::new(),
             code_text: String::new(),
             code_error: String::new(),
-            mons: win::monitors(),
+            mons: sys::monitors(),
             listening: None,
             focus_name: false,
             toast: None,
             upd: Upd::Idle,
             upd_hidden: false,
             upd_rx: None,
+            install_rx: None,
+            upd_error: None,
             ed: Default::default(),
             ex: Default::default(),
             undo: Vec::new(),
@@ -286,7 +290,7 @@ impl App {
             want_shortcut: [true, true],
         };
         app.refresh_shortcuts();
-        app.want_shortcut = [0, 1].map(|i| !app.shortcuts[i].has_current());
+        app.want_shortcut = [0, 1].map(|i| sys::SHORTCUTS && !app.shortcuts[i].has_current());
         if !welcome && !app.cfg.shortcuts_asked && app.want_shortcut.iter().any(|w| *w) {
             app.modal = Modal::Shortcuts;
         }
@@ -375,15 +379,17 @@ impl App {
         egui::Frame::none().fill(CARD).stroke(Stroke::new(1.0_f32, BORDER)).rounding(12.0).inner_margin(egui::Margin::symmetric(16.0, 4.0)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.data_mut(|d| d.insert_temp(egui::Id::new("row_first"), true));
+            let [there, old, new] = ["In the", "Update my", "Shortcut in the"].map(|t| format!("{t} {}", sys::APP_MENU));
+            let old = old + " shortcut";
             for (i, place) in PLACES.iter().enumerate() {
                 let found = &self.shortcuts[i];
                 let (title, sub) = match (place, found.has_current(), !found.other_copy.is_empty()) {
                     (Place::Desktop, true, _) => ("On your desktop", "Already there"),
-                    (Place::StartMenu, true, _) => ("In the Start menu", "Already there"),
+                    (Place::StartMenu, true, _) => (there.as_str(), "Already there"),
                     (Place::Desktop, false, true) => ("Update my desktop shortcut", "It still opens an older copy"),
-                    (Place::StartMenu, false, true) => ("Update my Start menu shortcut", "It still opens an older copy"),
+                    (Place::StartMenu, false, true) => (old.as_str(), "It still opens an older copy"),
                     (Place::Desktop, false, false) => ("Shortcut on my desktop", "Double-click it to open Pinpoint"),
-                    (Place::StartMenu, false, false) => ("Shortcut in the Start menu", "Find Pinpoint by typing its name in Start"),
+                    (Place::StartMenu, false, false) => (new.as_str(), sys::APP_MENU_HINT),
                 };
                 let done = found.has_current();
                 row(ui, title, sub, |ui| {
@@ -458,6 +464,45 @@ impl App {
         }
     }
 
+    /// Downloads and installs the new version, then restarts with it.
+    fn start_update(&mut self, ctx: &egui::Context) {
+        let Upd::Available(release) = &self.upd else { return };
+        let Some(file) = release.file.clone() else {
+            sys::open_url(update::RELEASES_PAGE);
+            return;
+        };
+        let (tx, rx) = mpsc::channel();
+        self.install_rx = Some((release.clone(), rx));
+        self.upd = Upd::Installing;
+        self.upd_error = None;
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(update::install(&file));
+            ctx.request_repaint();
+        });
+    }
+
+    fn poll_install(&mut self, ctx: &egui::Context) {
+        let Some((release, rx)) = &self.install_rx else { return };
+        let Ok(result) = rx.try_recv() else { return };
+        match result {
+            Ok(exe) => {
+                // Save first: the new version reads the same settings.
+                if self.dirty_since.is_some() {
+                    self.commit();
+                }
+                update::restart(&exe);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            Err(e) => {
+                self.upd = Upd::Available(release.clone());
+                self.upd_error = Some(e);
+                self.upd_hidden = false;
+            }
+        }
+        self.install_rx = None;
+    }
+
     // --------------------------------------------------------- saving, sync
 
     fn poll_external(&mut self) {
@@ -465,7 +510,7 @@ impl App {
             return;
         }
         self.last_poll = Instant::now();
-        self.daemon_running = win::ctl_hwnd().is_some();
+        self.daemon_running = sys::overlay_running();
         if self.dirty_since.is_none() {
             let m = Config::mtime();
             if m != self.last_mtime {
@@ -482,7 +527,7 @@ impl App {
         if self.cfg.save().is_ok() {
             self.last_mtime = Config::mtime();
         }
-        win::notify(win::MSG_RELOAD);
+        sys::notify(sys::MSG_RELOAD);
         self.dirty_since = None;
     }
 
@@ -756,7 +801,7 @@ impl App {
         if self.dirty_since.is_some() {
             self.commit();
         }
-        win::notify(win::MSG_QUIT);
+        sys::notify(sys::MSG_QUIT);
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
 
@@ -1108,7 +1153,7 @@ impl App {
         part_card(ui, "Exact position", "", |ui| {
             if self.mons.len() > 1 {
                 row(ui, "Screen", "", |ui| {
-                    let label = |i: usize, m: &win::MonitorInfo| {
+                    let label = |i: usize, m: &sys::MonitorInfo| {
                         let name = if m.primary { "Main screen".to_string() } else { format!("Screen {}", i + 1) };
                         format!("{name}  ({}x{})", m.w(), m.h())
                     };
@@ -1140,7 +1185,7 @@ impl App {
             self.cfg.active = self.sel;
             self.dirty_since = Some(Instant::now() - Duration::from_secs(1));
             self.flush(false, ui.ctx());
-            win::notify(win::MSG_DRAG);
+            sys::notify(sys::MSG_DRAG);
         }
     }
 
@@ -1178,7 +1223,7 @@ impl App {
         part_card(ui, "Add a game", "", |ui| {
             row(ui, "Pick an open program", "Start your game first, then pick it here", |ui| {
                 if ui.button("Refresh").on_hover_text("Update the list of open programs").clicked() {
-                    self.running = win::running_apps();
+                    self.running = sys::running_apps();
                 }
                 egui::ComboBox::from_id_salt("running").width(200.0).selected_text("Choose...").show_ui(ui, |ui| {
                     if self.running.is_empty() {
@@ -1192,16 +1237,13 @@ impl App {
                     }
                 });
             });
-            row(ui, "Or type the program name", "For example cs2.exe", |ui| {
+            row(ui, "Or type the program name", &format!("For example {}", sys::GAME_EXAMPLE), |ui| {
                 let can_add = !self.new_game.trim().is_empty();
                 let add = ui.add_enabled(can_add, egui::Button::new("Add")).clicked();
-                let resp = ui.add(egui::TextEdit::singleline(&mut self.new_game).hint_text("game.exe").desired_width(170.0));
+                let resp = ui.add(egui::TextEdit::singleline(&mut self.new_game).hint_text(sys::GAME_EXAMPLE).desired_width(170.0));
                 let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 if (add || enter) && can_add {
-                    let mut name = self.new_game.trim().to_string();
-                    if !name.to_ascii_lowercase().ends_with(".exe") {
-                        name.push_str(".exe");
-                    }
+                    let name = sys::game_name(&self.new_game);
                     if !p.games.iter().any(|g| g.eq_ignore_ascii_case(&name)) {
                         p.games.push(name);
                         *changed = true;
@@ -1233,10 +1275,11 @@ impl App {
             caption(ui, "Opening Pinpoint");
             let mut shortcut_change: Option<(Place, bool)> = None;
             card(ui, |ui| {
-                for (i, place) in PLACES.iter().enumerate() {
+                let in_menu = format!("Shortcut in the {}", sys::APP_MENU);
+                for (i, place) in PLACES.iter().enumerate().filter(|_| sys::SHORTCUTS) {
                     let (title, sub) = match place {
                         Place::Desktop => ("Shortcut on the desktop", "Double-click it to open Pinpoint"),
-                        Place::StartMenu => ("Shortcut in the Start menu", "Find Pinpoint by typing its name in Start"),
+                        Place::StartMenu => (in_menu.as_str(), sys::APP_MENU_HINT),
                     };
                     let mut on = self.shortcuts[i].has_current();
                     row(ui, title, sub, |ui| {
@@ -1245,12 +1288,12 @@ impl App {
                         }
                     });
                 }
-                row(ui, "Start with Windows", "Starts quietly in the tray when you log in", |ui| {
+                row(ui, sys::AUTOSTART, "Starts quietly in the tray when you log in", |ui| {
                     if toggle(ui, &mut self.autostart) {
-                        win::set_autostart(self.autostart, &own_exe());
+                        sys::set_autostart(self.autostart, &own_exe());
                     }
                 });
-                row(ui, &format!("Open this window when I start {APP_NAME}"), "Starting with Windows always stays in the tray", |ui| *changed |= toggle(ui, &mut self.cfg.open_settings_on_start));
+                row(ui, &format!("Open this window when I start {APP_NAME}"), &format!("\"{}\" always stays in the tray", sys::AUTOSTART), |ui| *changed |= toggle(ui, &mut self.cfg.open_settings_on_start));
             });
             if let Some((place, on)) = shortcut_change {
                 let exe = own_exe();
@@ -1283,6 +1326,10 @@ impl App {
                 });
             });
             ui.add_space(2.0);
+            if let Some(note) = sys::hotkey_note() {
+                hint(ui, note);
+                ui.add_space(4.0);
+            }
             let hk = &mut self.cfg.hotkeys;
             let listening = &mut self.listening;
             card(ui, |ui| {
@@ -1327,21 +1374,23 @@ impl App {
 
             caption(ui, "Updates");
             let mut check_now = false;
+            let mut install_now = false;
             card(ui, |ui| {
-                row(ui, "Check for updates", "Asks GitHub once when this window opens. Pinpoint never downloads or installs anything by itself.", |ui| *changed |= toggle(ui, &mut self.cfg.check_updates));
+                row(ui, "Check for updates", "Asks GitHub once when this window opens. Nothing is downloaded until you press Update.", |ui| *changed |= toggle(ui, &mut self.cfg.check_updates));
                 let status = match &self.upd {
                     Upd::Idle => "Not checked yet".to_string(),
                     Upd::Checking => "Checking...".to_string(),
                     Upd::Latest => "You have the newest version".to_string(),
-                    Upd::Available(v) => format!("Version {v} is available"),
+                    Upd::Installing => "Updating...".to_string(),
+                    Upd::Available(r) => format!("Version {} is available", r.version),
                     Upd::Failed(e) => format!("Could not check: {e}"),
                 };
                 row(ui, &format!("{APP_NAME} {}", env!("CARGO_PKG_VERSION")), &status, |ui| {
                     if let Upd::Available(_) = self.upd {
-                        if primary(ui, "Download") {
-                            win::open_url(update::RELEASES_PAGE);
+                        if primary(ui, "Update") {
+                            install_now = true;
                         }
-                    } else if ui.add_enabled(!matches!(self.upd, Upd::Checking), egui::Button::new("Check now")).clicked() {
+                    } else if ui.add_enabled(!matches!(self.upd, Upd::Checking | Upd::Installing), egui::Button::new("Check now")).clicked() {
                         check_now = true;
                     }
                 });
@@ -1349,11 +1398,14 @@ impl App {
             if check_now {
                 self.spawn_check(ui.ctx());
             }
+            if install_now {
+                self.start_update(ui.ctx());
+            }
 
             caption(ui, "Safety and privacy");
             card(ui, |ui| {
                 row(ui, "Only draws a window", "No injection, no game hooks, no memory reading, no screen capture, no keyboard or mouse hooks.", |_| {});
-                row(ui, "No data leaves your PC", "The only network call is the optional update check to GitHub.", |_| {});
+                row(ui, "No data leaves your PC", "Pinpoint only goes online to look for updates on GitHub, and to download one when you press Update.", |_| {});
                 row(ui, "Borderless or windowed games", "An overlay can't draw over exclusive fullscreen.", |_| {});
                 row(ui, "Check the rules of your game", "Some games or tournaments don't allow crosshair overlays.", |_| {});
             });
@@ -1364,12 +1416,12 @@ impl App {
             card(ui, |ui| {
                 row(ui, "Settings folder", "Where your crosshairs are stored", |ui| {
                     if ui.button("Open").clicked() {
-                        let _ = std::process::Command::new("explorer").arg(config::dir()).spawn();
+                        sys::open_folder(&config::dir());
                     }
                 });
                 row(ui, "Source code", "Free and open source (MIT)", |ui| {
                     if ui.button("GitHub").clicked() {
-                        win::open_url(update::PROJECT_PAGE);
+                        sys::open_url(update::PROJECT_PAGE);
                     }
                 });
                 row(ui, "Quick tour", "Show the welcome screen again", |ui| {
@@ -1485,7 +1537,7 @@ impl App {
                 ("2", "Change it with Shape, Color and Position. It updates live."),
                 (
                     "3",
-                    "Close this window when you're done. Pinpoint keeps running in the tray (the ^ arrow at the bottom right of the taskbar).",
+                    sys::TRAY_HINT,
                 ),
             ] {
                 ui.horizontal(|ui| {
@@ -1541,23 +1593,31 @@ impl App {
     }
 
     fn banners(&mut self, ui: &mut Ui) {
-        if let Upd::Available(v) = &self.upd {
-            if !self.upd_hidden {
-                let text = format!("{APP_NAME} {v} is out. You have {}.", env!("CARGO_PKG_VERSION"));
-                let mut later = false;
-                banner(ui, false, &text, |ui| {
-                    if ui.button("Later").clicked() {
-                        later = true;
-                    }
-                    if primary(ui, "Download") {
-                        win::open_url(update::RELEASES_PAGE);
-                    }
-                });
-                if later {
-                    self.upd_hidden = true;
+        if let Upd::Installing = self.upd {
+            banner(ui, false, "Updating. Pinpoint restarts by itself in a moment...", |ui| {
+                ui.spinner();
+            });
+            ui.add_space(8.0);
+        }
+        if let (Upd::Available(new), false) = (&self.upd, self.upd_hidden) {
+            let text = match &self.upd_error {
+                Some(e) => format!("The update did not work. {e}"),
+                None => format!("{APP_NAME} {} is out. You have {}.", new.version, env!("CARGO_PKG_VERSION")),
+            };
+            let (mut later, mut go) = (false, false);
+            banner(ui, self.upd_error.is_some(), &text, |ui| {
+                later = ui.button("Later").clicked();
+                go = primary(ui, if self.upd_error.is_some() { "Try again" } else { "Update" });
+                let page = if self.upd_error.is_some() { "Download page" } else { "What's new" };
+                if ui.button(page).clicked() {
+                    sys::open_url(update::RELEASES_PAGE);
                 }
-                ui.add_space(8.0);
+            });
+            self.upd_hidden |= later;
+            if go {
+                self.start_update(ui.ctx());
             }
+            ui.add_space(8.0);
         }
         if self.modal == Modal::None && self.shortcuts.iter().any(|f| !f.other_copy.is_empty()) {
             let mut fix = false;
@@ -1577,16 +1637,16 @@ impl App {
             }
             ui.add_space(8.0);
         }
-        if self.autostart && win::autostart_points_elsewhere(&own_exe()) {
+        if self.autostart && sys::autostart_points_elsewhere(&own_exe()) {
             let mut fix = false;
-            banner(ui, true, "\"Start with Windows\" still starts an older copy of the app.", |ui| {
+            banner(ui, true, &format!("\"{}\" still starts an older copy of the app.", sys::AUTOSTART), |ui| {
                 if primary(ui, "Use this one") {
                     fix = true;
                 }
             });
             if fix {
-                win::set_autostart(true, &own_exe());
-                self.toast("Start with Windows now starts this copy");
+                sys::set_autostart(true, &own_exe());
+                self.toast(format!("\"{}\" now uses this copy", sys::AUTOSTART));
             }
             ui.add_space(8.0);
         }
@@ -1606,7 +1666,7 @@ impl App {
 fn place_name(p: Place) -> &'static str {
     match p {
         Place::Desktop => "desktop",
-        Place::StartMenu => "Start menu",
+        Place::StartMenu => sys::APP_MENU,
     }
 }
 
@@ -2094,7 +2154,7 @@ fn hotkey_text(h: &Hotkey) -> String {
         parts.push("Ctrl");
     }
     if h.alt {
-        parts.push("Alt");
+        parts.push(if cfg!(target_os = "macos") { "Option" } else { "Alt" });
     }
     if h.shift {
         parts.push("Shift");
@@ -2164,12 +2224,12 @@ fn hotkey_row(ui: &mut Ui, title: &str, sub: &str, h: &mut Hotkey, listening: &m
         if ui.add(b).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Click, then press the new shortcut").clicked() {
             if mine {
                 *listening = None;
-                win::notify(win::MSG_RESUME_KEYS);
+                sys::notify(sys::MSG_RESUME_KEYS);
             } else {
                 if listening.is_none() {
                     // Release the global shortcuts, otherwise the overlay
                     // would swallow the combination before this window sees it.
-                    win::notify(win::MSG_PAUSE_KEYS);
+                    sys::notify(sys::MSG_PAUSE_KEYS);
                 }
                 *listening = Some(title.to_string());
             }
@@ -2180,11 +2240,11 @@ fn hotkey_row(ui: &mut Ui, title: &str, sub: &str, h: &mut Hotkey, listening: &m
                     *h = new;
                     *changed = true;
                     *listening = None;
-                    win::notify(win::MSG_RESUME_KEYS);
+                    sys::notify(sys::MSG_RESUME_KEYS);
                 }
                 Some(Captured::Cancel) => {
                     *listening = None;
-                    win::notify(win::MSG_RESUME_KEYS);
+                    sys::notify(sys::MSG_RESUME_KEYS);
                 }
                 None => {}
             }
@@ -2195,21 +2255,26 @@ fn hotkey_row(ui: &mut Ui, title: &str, sub: &str, h: &mut Hotkey, listening: &m
 // ---------------------------------------------------------------------- style
 
 fn setup_style(ctx: &egui::Context) {
-    // Segoe UI ships with every Windows install, so it costs nothing to ship.
+    // Pinpoint is always dark, also when the system is set to light.
+    ctx.set_theme(egui::Theme::Dark);
+    ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(egui::SystemTheme::Dark));
+
     let mut fonts = egui::FontDefinitions::default();
-    let fallback = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
-    if let Ok(bytes) = std::fs::read(r"C:\Windows\Fonts\segoeui.ttf") {
-        fonts.font_data.insert("segoe".into(), egui::FontData::from_owned(bytes));
+    // Has the arrows that some system fonts miss.
+    fonts.families.entry(FontFamily::Proportional).or_default().push("Hack".into());
+    let mut bold_fonts = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
+    // The first pair that is installed; otherwise egui's own font.
+    let read = |path: &str| std::fs::read(path).ok().map(egui::FontData::from_owned);
+    if let Some((regular, strong)) = sys::FONTS.iter().find_map(|(r, b)| Some((read(r)?, read(b)))) {
+        fonts.font_data.insert("system".into(), regular);
         if let Some(f) = fonts.families.get_mut(&FontFamily::Proportional) {
-            f.insert(0, "segoe".into());
+            f.insert(0, "system".into());
         }
-    }
-    let mut bold_fonts = fallback;
-    if let Ok(bytes) = std::fs::read(r"C:\Windows\Fonts\seguisb.ttf") {
-        fonts.font_data.insert("segoe-semibold".into(), egui::FontData::from_owned(bytes));
-        bold_fonts.insert(0, "segoe-semibold".into());
-    } else if fonts.font_data.contains_key("segoe") {
-        bold_fonts.insert(0, "segoe".into());
+        let name = if strong.is_some() { "system-bold" } else { "system" };
+        bold_fonts.insert(0, name.into());
+        if let Some(data) = strong {
+            fonts.font_data.insert(name.into(), data);
+        }
     }
     fonts.families.insert(bold_family(), bold_fonts);
     ctx.set_fonts(fonts);
@@ -2255,7 +2320,7 @@ fn setup_style(ctx: &egui::Context) {
     }
     v.widgets.open.weak_bg_fill = Color32::from_rgb(42, 45, 56);
     v.widgets.open.rounding = r;
-    ctx.set_style(s);
+    ctx.set_style_of(egui::Theme::Dark, s);
 }
 
 impl eframe::App for App {
@@ -2265,7 +2330,7 @@ impl eframe::App for App {
             self.commit();
         }
         if self.listening.is_some() {
-            win::notify(win::MSG_RESUME_KEYS);
+            sys::notify(sys::MSG_RESUME_KEYS);
         }
     }
 
@@ -2278,6 +2343,7 @@ impl App {
     fn show(&mut self, ctx: &egui::Context) {
         self.poll_external();
         self.poll_update();
+        self.poll_install(ctx);
         let mut changed = false;
 
         // Undo/redo first, so the change detection below sees the result.
@@ -2363,8 +2429,8 @@ pub fn run() {
     if let Ok(exe) = std::env::current_exe() {
         update::clean_up(&exe);
     }
-    if !win::single_instance(w!("Local\\XhCrosshairSettings")) {
-        win::focus_settings();
+    if !sys::claim_settings_window() {
+        sys::focus_settings();
         return;
     }
     let icon = {
@@ -2376,7 +2442,7 @@ pub fn run() {
         egui::IconData { rgba, width: 64, height: 64 }
     };
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_title(APP_NAME).with_icon(icon).with_inner_size([1160.0, 780.0]).with_min_inner_size([980.0, 680.0]),
+        viewport: egui::ViewportBuilder::default().with_title(APP_NAME).with_app_id("pinpoint").with_icon(icon).with_inner_size([1160.0, 780.0]).with_min_inner_size([980.0, 680.0]),
         renderer: eframe::Renderer::Glow,
         multisampling: 0,
         depth_buffer: 0,
@@ -2388,6 +2454,12 @@ pub fn run() {
         options,
         Box::new(|cc| {
             setup_style(&cc.egui_ctx);
+            let ctx = cc.egui_ctx.clone();
+            sys::on_focus_request(move || {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                ctx.request_repaint();
+            });
             Ok(Box::new(App::new(&cc.egui_ctx)))
         }),
     );

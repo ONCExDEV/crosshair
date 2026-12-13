@@ -20,6 +20,8 @@ impl Robot {
         ONCE.call_once(|| {
             let dir = std::env::temp_dir().join(format!("pinpoint-test-{}", std::process::id()));
             std::env::set_var("APPDATA", &dir);
+            std::env::set_var("XDG_CONFIG_HOME", &dir);
+            std::env::set_var("HOME", &dir);
             assert!(config::dir().starts_with(&dir), "never touch the real settings");
             Config { check_updates: false, welcome_done: true, shortcuts_asked: true, ..Config::default() }.save().unwrap();
         });
@@ -144,6 +146,25 @@ const CTRL: Modifiers = Modifiers { ctrl: true, command: true, ..Modifiers::NONE
 fn ends(c: &Contour) -> [(f32, f32); 2] {
     let (a, b) = (c.nodes[0].p, c.nodes[c.nodes.len() - 1].p);
     [(a.x, a.y), (b.x, b.y)]
+}
+
+#[test]
+fn it_stays_dark_on_a_light_system() {
+    let mut r = Robot::new(Page::Crosshair);
+    let input = egui::RawInput { system_theme: Some(egui::Theme::Light), ..Default::default() };
+    let ctx = r.ctx.clone();
+    let _ = ctx.run(input, |ctx| r.app.show(ctx));
+    assert_eq!(ctx.style().visuals.override_text_color, Some(TEXT));
+}
+
+#[test]
+fn every_letter_in_the_window_can_be_drawn() {
+    let r = Robot::new(Page::Crosshair);
+    for family in [FontFamily::Proportional, bold_family()] {
+        for c in "Aa09%°←↑↓↔↕✔".chars() {
+            assert!(r.ctx.fonts(|f| f.has_glyph(&FontId::new(14.0, family.clone()), c)), "{c} in {family}");
+        }
+    }
 }
 
 #[test]

@@ -1,5 +1,17 @@
 # Changelog
 
+## 2.2.0
+
+### New
+- **Linux version**, for X11 and for Wayland through XWayland. With a tray icon, shortcuts, a crosshair per game (also for Proton and Wine games), and commands such as `pinpoint --toggle`.
+- **macOS version**, for Apple and Intel Macs. It lives in the menu bar.
+- **The Update button is back.** One click downloads the new version, checks it, replaces the old one and restarts. Nothing is downloaded until you press it, and only a file whose size and SHA-256 match what GitHub lists is installed.
+
+### Changed
+- Pinpoint stays dark when your system is set to light. Before, buttons turned white and some text could not be read.
+- A game in the Games tab matches with and without `.exe`, so the same settings work on every system.
+- `crosshair.exe` is no longer part of a release. The Update button in versions 1.x needed it; from 1.x, download Pinpoint by hand.
+
 ## 2.1.0
 
 ### New

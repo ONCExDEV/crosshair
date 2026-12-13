@@ -8,13 +8,6 @@
 
 use std::path::{Path, PathBuf};
 
-use windows::core::{Interface, GUID, PCWSTR};
-use windows::Win32::Foundation::TRUE;
-use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, IPersistFile, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, STGM_READ};
-use windows::Win32::UI::Shell::{IShellLinkW, SHGetKnownFolderPath, ShellLink, FOLDERID_Desktop, FOLDERID_Programs, KF_FLAG_DEFAULT};
-
-use crate::win::wide;
-
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Place {
     Desktop,
@@ -38,64 +31,130 @@ impl Found {
     }
 }
 
-fn com() {
-    unsafe {
-        // Already initialized on this thread is fine too.
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+#[cfg(windows)]
+use windows_links::*;
+
+/// Windows .lnk files.
+#[cfg(windows)]
+mod windows_links {
+    use super::Place;
+    use crate::win::wide;
+    use std::path::{Path, PathBuf};
+    use windows::core::{Interface, GUID, PCWSTR};
+    use windows::Win32::Foundation::TRUE;
+    use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, IPersistFile, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, STGM_READ};
+    use windows::Win32::UI::Shell::{IShellLinkW, SHGetKnownFolderPath, ShellLink, FOLDERID_Desktop, FOLDERID_Programs, KF_FLAG_DEFAULT};
+
+    pub const EXTENSION: &str = "lnk";
+
+    fn com() {
+        unsafe {
+            // Already initialized on this thread is fine too.
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+    }
+
+    fn known_folder(id: &GUID) -> Option<PathBuf> {
+        unsafe {
+            let p = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None).ok()?;
+            let s = p.to_string().ok();
+            CoTaskMemFree(Some(p.0 as *const _));
+            s.map(PathBuf::from)
+        }
+    }
+
+    pub fn folder(place: Place) -> Option<PathBuf> {
+        match place {
+            Place::Desktop => known_folder(&FOLDERID_Desktop),
+            Place::StartMenu => known_folder(&FOLDERID_Programs),
+        }
+    }
+
+    fn shell_link() -> Result<IShellLinkW, String> {
+        com();
+        unsafe { CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER) }.map_err(|e| format!("Windows could not make a shortcut ({e})."))
+    }
+
+    /// The program a .lnk file opens.
+    pub fn target(lnk: &Path) -> Option<String> {
+        let link = shell_link().ok()?;
+        unsafe {
+            let file: IPersistFile = link.cast().ok()?;
+            let w = wide(&lnk.display().to_string());
+            file.Load(PCWSTR(w.as_ptr()), STGM_READ).ok()?;
+            let mut buf = [0u16; 1024];
+            link.GetPath(&mut buf, std::ptr::null_mut(), 0).ok()?;
+            let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            (n > 0).then(|| String::from_utf16_lossy(&buf[..n]))
+        }
+    }
+
+    /// Writes `lnk` so it opens `exe`. Replaces the file if it exists.
+    pub fn write(lnk: &Path, exe: &Path) -> Result<(), String> {
+        let link = shell_link()?;
+        let exe_w = wide(&exe.display().to_string());
+        let dir_w = wide(&exe.parent().map(|d| d.display().to_string()).unwrap_or_default());
+        let desc = wide("Pinpoint crosshair overlay");
+        let lnk_w = wide(&lnk.display().to_string());
+        unsafe {
+            link.SetPath(PCWSTR(exe_w.as_ptr())).map_err(|e| format!("Could not set the shortcut target ({e})."))?;
+            let _ = link.SetWorkingDirectory(PCWSTR(dir_w.as_ptr()));
+            let _ = link.SetDescription(PCWSTR(desc.as_ptr()));
+            let _ = link.SetIconLocation(PCWSTR(exe_w.as_ptr()), 0);
+            let file: IPersistFile = link.cast().map_err(|e| e.to_string())?;
+            file.Save(PCWSTR(lnk_w.as_ptr()), TRUE).map_err(|e| format!("Could not save the shortcut ({e})."))?;
+        }
+        Ok(())
     }
 }
 
-fn known_folder(id: &GUID) -> Option<PathBuf> {
-    unsafe {
-        let p = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None).ok()?;
-        let s = p.to_string().ok();
-        CoTaskMemFree(Some(p.0 as *const _));
-        s.map(PathBuf::from)
+#[cfg(target_os = "linux")]
+use linux_links::*;
+
+/// Linux .desktop files.
+#[cfg(target_os = "linux")]
+mod linux_links {
+    use super::Place;
+    use crate::linux;
+    use std::path::{Path, PathBuf};
+
+    pub use crate::linux::launcher_target as target;
+    pub const EXTENSION: &str = "desktop";
+
+    pub fn folder(place: Place) -> Option<PathBuf> {
+        match place {
+            Place::Desktop => linux::desktop_folder(),
+            Place::StartMenu => Some(linux::apps_folder()),
+        }
+    }
+
+    pub fn write(file: &Path, exe: &Path) -> Result<(), String> {
+        linux::write_launcher(file, exe, "").map_err(|e| format!("Could not save the shortcut ({e})."))
     }
 }
 
-pub fn folder(place: Place) -> Option<PathBuf> {
-    match place {
-        Place::Desktop => known_folder(&FOLDERID_Desktop),
-        Place::StartMenu => known_folder(&FOLDERID_Programs),
-    }
-}
+#[cfg(target_os = "macos")]
+use no_links::*;
 
-fn shell_link() -> Result<IShellLinkW, String> {
-    com();
-    unsafe { CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER) }.map_err(|e| format!("Windows could not make a shortcut ({e})."))
-}
+/// On macOS the app simply lives in Applications.
+#[cfg(target_os = "macos")]
+mod no_links {
+    use super::Place;
+    use std::path::{Path, PathBuf};
 
-/// The program a .lnk file opens.
-pub fn target(lnk: &Path) -> Option<String> {
-    let link = shell_link().ok()?;
-    unsafe {
-        let file: IPersistFile = link.cast().ok()?;
-        let w = wide(&lnk.display().to_string());
-        file.Load(PCWSTR(w.as_ptr()), STGM_READ).ok()?;
-        let mut buf = [0u16; 1024];
-        link.GetPath(&mut buf, std::ptr::null_mut(), 0).ok()?;
-        let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-        (n > 0).then(|| String::from_utf16_lossy(&buf[..n]))
-    }
-}
+    pub const EXTENSION: &str = "-";
 
-/// Writes `lnk` so it opens `exe`. Replaces the file if it exists.
-pub fn write(lnk: &Path, exe: &Path) -> Result<(), String> {
-    let link = shell_link()?;
-    let exe_w = wide(&exe.display().to_string());
-    let dir_w = wide(&exe.parent().map(|d| d.display().to_string()).unwrap_or_default());
-    let desc = wide("Pinpoint crosshair overlay");
-    let lnk_w = wide(&lnk.display().to_string());
-    unsafe {
-        link.SetPath(PCWSTR(exe_w.as_ptr())).map_err(|e| format!("Could not set the shortcut target ({e})."))?;
-        let _ = link.SetWorkingDirectory(PCWSTR(dir_w.as_ptr()));
-        let _ = link.SetDescription(PCWSTR(desc.as_ptr()));
-        let _ = link.SetIconLocation(PCWSTR(exe_w.as_ptr()), 0);
-        let file: IPersistFile = link.cast().map_err(|e| e.to_string())?;
-        file.Save(PCWSTR(lnk_w.as_ptr()), TRUE).map_err(|e| format!("Could not save the shortcut ({e})."))?;
+    pub fn folder(_: Place) -> Option<PathBuf> {
+        None
     }
-    Ok(())
+
+    pub fn target(_: &Path) -> Option<String> {
+        None
+    }
+
+    pub fn write(_: &Path, _: &Path) -> Result<(), String> {
+        Err("Drag Pinpoint to Applications instead.".into())
+    }
 }
 
 /// True when both paths name the same file. Resolves short (8.3) names such
@@ -110,16 +169,20 @@ pub fn same_file(a: &Path, b: &Path) -> bool {
 /// Is this a program name the app has shipped under?
 fn is_app_exe(path: &str) -> bool {
     let name = Path::new(path).file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
-    name == "crosshair.exe" || (name.starts_with("pinpoint") && name.ends_with(".exe"))
+    if cfg!(windows) {
+        name == "crosshair.exe" || (name.starts_with("pinpoint") && name.ends_with(".exe"))
+    } else {
+        name.starts_with("pinpoint")
+    }
 }
 
-/// Looks at the .lnk files directly in `dir`.
+/// Looks at the shortcuts directly in `dir`.
 pub fn scan_dir(dir: &Path, exe: &Path) -> Found {
     let mut found = Found::default();
     let Ok(entries) = std::fs::read_dir(dir) else { return found };
     for e in entries.flatten() {
         let p = e.path();
-        if !p.extension().map(|x| x.eq_ignore_ascii_case("lnk")).unwrap_or(false) {
+        if !p.extension().map(|x| x.eq_ignore_ascii_case(EXTENSION)).unwrap_or(false) {
             continue;
         }
         let Some(t) = target(&p) else { continue };
@@ -147,7 +210,8 @@ pub fn add(place: Place, exe: &Path) -> Result<(), String> {
         return found.other_copy.iter().try_for_each(|lnk| write(lnk, exe));
     }
     let dir = folder(place).ok_or("Could not find the folder for the shortcut.")?;
-    write(&dir.join(format!("{}.lnk", crate::APP_NAME)), exe)
+    let name = if cfg!(windows) { crate::APP_NAME.to_string() } else { crate::APP_NAME.to_lowercase() };
+    write(&dir.join(format!("{name}.{EXTENSION}")), exe)
 }
 
 /// Points every shortcut that opens another copy at this exe instead.
@@ -164,7 +228,7 @@ pub fn remove(place: Place, exe: &Path) {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod tests {
     use super::*;
 
@@ -199,6 +263,8 @@ mod tests {
 
     #[test]
     fn short_and_long_names_are_the_same_file() {
+        use crate::win::wide;
+        use windows::core::PCWSTR;
         use windows::Win32::Storage::FileSystem::GetShortPathNameW;
         let dir = std::env::temp_dir().join(format!("pinpoint long folder name {}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();

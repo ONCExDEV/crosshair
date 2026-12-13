@@ -2,8 +2,10 @@
 //! (`--settings`). The settings window runs as its own process so its memory
 //! is released when it closes.
 
-#![windows_subsystem = "windows"]
+#![cfg_attr(windows, windows_subsystem = "windows")]
 
+#[cfg_attr(target_os = "linux", path = "daemon_linux.rs")]
+#[cfg_attr(target_os = "macos", path = "daemon_mac.rs")]
 mod daemon;
 mod settings;
 
