@@ -1419,7 +1419,7 @@ impl App {
                         sys::open_folder(&config::dir());
                     }
                 });
-                row(ui, "Source code", "Free and open source (MIT)", |ui| {
+                row(ui, "Source code", "Free and open source (GPL-3.0)", |ui| {
                     if ui.button("GitHub").clicked() {
                         sys::open_url(update::PROJECT_PAGE);
                     }

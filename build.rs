@@ -12,7 +12,7 @@ fn main() {
         res.set("CompanyName", "ONCExDEV");
         res.set("InternalName", "pinpoint");
         res.set("OriginalFilename", "Pinpoint.exe");
-        res.set("LegalCopyright", "Copyright (c) 2026 ONCExDEV. MIT License.");
+        res.set("LegalCopyright", "Copyright (c) 2026 ONCExDEV. GPL-3.0 License.");
         res.set("Comments", "Open source: https://github.com/ONCExDEV/crosshair");
         res.compile().expect("failed to embed Windows resources");
     }

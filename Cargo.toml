@@ -3,7 +3,7 @@ name = "pinpoint"
 version = "2.2.0"
 edition = "2021"
 description = "Pinpoint: a tiny, injection-free crosshair overlay for Windows, Linux and macOS"
-license = "MIT"
+license = "GPL-3.0-only"
 repository = "https://github.com/ONCExDEV/crosshair"
 build = "build.rs"
 
