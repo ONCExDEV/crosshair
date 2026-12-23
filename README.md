@@ -12,6 +12,7 @@ Tiny, free and open source. Pick a crosshair, make it yours, and it sits pixel-p
 [![macOS](https://img.shields.io/badge/Download-macOS-34E4A0?style=for-the-badge)](https://github.com/ONCExDEV/crosshair/releases/latest/download/Pinpoint-macos.zip)
 
 ![Release](https://img.shields.io/github/v/release/ONCExDEV/crosshair?style=flat-square&color=34E4A0&label=version)
+[![Downloads](https://img.shields.io/badge/downloads-400%2B-F59E0B?style=flat-square)](https://github.com/ONCExDEV/crosshair/releases)
 ![Systems](https://img.shields.io/badge/Windows%20%7C%20Linux%20%7C%20macOS-3B82F6?style=flat-square)
 ![Size](https://img.shields.io/badge/size-~5%20MB-8B5CF6?style=flat-square)
 ![License](https://img.shields.io/github/license/ONCExDEV/crosshair?style=flat-square&color=4ADE80)

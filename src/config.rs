@@ -497,9 +497,6 @@ pub const MAX_SLOTS: usize = 40;
 impl Loadout {
     fn sanitize(&mut self) {
         self.name = self.name.chars().take(60).collect();
-        if self.name.trim().is_empty() {
-            self.name = "Loadout".into();
-        }
         self.games.retain(|g| !g.trim().is_empty());
         self.slots.truncate(MAX_SLOTS);
         for s in &mut self.slots {

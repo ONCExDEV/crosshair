@@ -295,7 +295,8 @@ impl App {
                 ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
                 for (i, l) in self.cfg.loadouts.iter().enumerate() {
                     let on = self.lo == i;
-                    let text = RichText::new(&l.name).font(bold(14.0)).color(if on { TEXT } else { MUTED });
+                    let name = if l.name.trim().is_empty() { "No name" } else { &l.name };
+                    let text = RichText::new(name).font(bold(14.0)).color(if on { TEXT } else { MUTED });
                     let b = egui::Button::new(text).fill(if on { CARD_HI } else { CARD }).stroke(Stroke::new(1.0_f32, if on { ACCENT } else { BORDER })).min_size(vec2(70.0, 32.0));
                     if ui.add(b).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                         self.lo = i;

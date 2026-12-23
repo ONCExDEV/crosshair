@@ -556,6 +556,13 @@ fn making_sharing_and_adding_a_loadout() {
     r.key(Key::Num1);
     assert_eq!(keys(&r), ["Not set", "Mouse side button 1", "1"]);
 
+    // The name can be emptied to type a new one.
+    r.app.cfg.loadouts[0].name.clear();
+    r.app.commit();
+    r.frames(2);
+    assert_eq!(r.find("No name").len(), 1);
+    r.app.cfg.loadouts[0].name = "Mine".into();
+
     r.click_text("Share");
     let code = r.copied.clone();
     assert!(code.starts_with("XL1:"));
