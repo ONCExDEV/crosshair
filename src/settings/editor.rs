@@ -1411,6 +1411,7 @@ fn remove_pixel(l: &mut Layer, (x, y): (i32, i32)) {
 impl App {
     pub(super) fn open_editor(&mut self) {
         self.page = Page::Editor;
+        self.ed_back = Page::Crosshair;
         self.ed.profile = None;
     }
 
@@ -1422,7 +1423,7 @@ impl App {
         let before = self.cfg.profiles[self.sel].drawing();
         let mut doc = before.clone();
         ed.check_selection(&doc);
-        if self.modal == Modal::None {
+        if self.modal == Modal::None && self.rec.is_none() {
             ed.keys(ctx, &mut doc);
         }
         let mut leave = false;
@@ -1487,7 +1488,7 @@ impl App {
         if leave {
             ed.finish_pen(&mut doc);
             ed.profile = None;
-            self.page = Page::Crosshair;
+            self.page = self.ed_back;
         }
         if doc != before {
             let p = &mut self.cfg.profiles[self.sel];
@@ -1792,6 +1793,18 @@ impl App {
         section(ui, "See-through", |ui| {
             prop(ui, "Opacity", |ui| *changed |= percent(ui, &mut p.opacity, 5));
         });
+        let mut record = false;
+        section(ui, "Fade with a button", |ui| {
+            check(ui, "On", &mut p.fade, changed);
+            if p.fade {
+                record = loadouts::button_box(ui, &p.fade_key, 180.0);
+                prop(ui, "Visible", |ui| *changed |= percent(ui, &mut p.fade_to, 0));
+                check(ui, "Press to switch instead of hold", &mut p.fade_switch, changed);
+            }
+        });
+        if record {
+            self.record_button(ui.ctx(), loadouts::For::Fade(self.sel));
+        }
     }
 }
 

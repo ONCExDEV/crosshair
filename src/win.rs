@@ -9,6 +9,7 @@ use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Diagnostics::ToolHelp::*;
 use windows::Win32::System::Registry::*;
 use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VkKeyScanW};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::sys::MonitorInfo;
@@ -214,6 +215,48 @@ pub fn on_focus_request(_: impl Fn() + Send + 'static) {}
 /// Something to know about global shortcuts on this system.
 pub fn hotkey_note() -> Option<&'static str> {
     None
+}
+
+/// Something to know about the buttons of loadouts on this system.
+pub fn button_note() -> Option<&'static str> {
+    None
+}
+
+/// Is this key or mouse button down right now? (`config::button_names`)
+/// Asks Windows about this one button. It is not a hook: nothing is
+/// installed, and no other key is seen.
+pub fn button_down(name: &str) -> bool {
+    let down = |vk: i32| vk != 0 && unsafe { GetAsyncKeyState(vk) } < 0;
+    let mouse = |left: bool| {
+        // Asks for the real button, also when left and right are swapped.
+        let swapped = unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0;
+        down(if left != swapped { 1 } else { 2 })
+    };
+    match name {
+        "Mouse1" => mouse(true),
+        "Mouse2" => mouse(false),
+        "Mouse3" => down(4),
+        "Mouse4" => down(5),
+        "Mouse5" => down(6),
+        "Shift" => down(0x10),
+        "Ctrl" => down(0x11),
+        "Alt" => down(0x12),
+        "Space" => down(0x20),
+        "Tab" => down(0x09),
+        "Enter" => down(0x0D),
+        "Backspace" => down(0x08),
+        _ => match (crate::config::vk(name), name.as_bytes()) {
+            // A digit counts on the number pad too.
+            (Some(vk), [b'0'..=b'9']) => down(vk as i32) || down(vk as i32 - 0x30 + 0x60),
+            (Some(vk), _) => down(vk as i32),
+            // Where a sign is depends on the keyboard.
+            (None, [c]) => match unsafe { VkKeyScanW(*c as u16) } {
+                -1 => false,
+                k => down((k & 0xFF) as i32),
+            },
+            _ => false,
+        },
+    }
 }
 
 /// How a typed program name is stored in the games list.

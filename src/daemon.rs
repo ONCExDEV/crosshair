@@ -17,6 +17,7 @@ use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use xh::config::{self, Config};
+use xh::live::{self, Live};
 use xh::render::{self, Frame};
 use xh::win::{self, wide};
 
@@ -30,6 +31,9 @@ const HK_SETTINGS: i32 = 4;
 const HK_ESC: i32 = 10;
 const HK_ENTER: i32 = 11;
 const HK_NUDGE: i32 = 12; // 12..=15 = 1px L,R,U,D; 16..=19 = 10px
+
+/// The timer that looks at the recorded buttons.
+const TIMER: usize = 1;
 
 const ID_TOGGLE: u32 = 1;
 const ID_DRAG: u32 = 2;
@@ -48,6 +52,11 @@ struct App {
     game: Option<usize>,
     /// Profile picked by hotkey/tray; cleared on the next foreground change.
     manual: Option<usize>,
+    /// See-through and loadout buttons.
+    live: Live,
+    ticking: bool,
+    /// The settings window is recording a button.
+    paused: bool,
     overlay: HWND,
     ctl: HWND,
     hook: HWINEVENTHOOK,
@@ -65,11 +74,11 @@ fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
 impl App {
     fn displayed(&self) -> usize {
         let auto = if self.cfg.auto_switch { self.game } else { None };
-        self.manual.or(auto).unwrap_or(self.cfg.active).min(self.cfg.profiles.len() - 1)
+        self.manual.or(self.live.crosshair(&self.cfg)).or(auto).unwrap_or(self.cfg.active).min(self.cfg.profiles.len() - 1)
     }
 
     fn visible(&self) -> bool {
-        self.drag || (self.cfg.enabled && (!self.cfg.hide_outside_games || self.game.is_some()))
+        self.drag || (self.cfg.enabled && (!self.cfg.hide_outside_games || self.game.is_some() || self.live.in_game()))
     }
 
     /// Show or hide the crosshair and remember the choice for the next start.
@@ -81,14 +90,48 @@ impl App {
         self.refresh();
     }
 
+    /// The timer only runs while there is a button to look at.
+    fn sync_timer(&mut self) {
+        let want = self.visible() && !self.drag && self.live.wants(&self.cfg, &self.cfg.profiles[self.displayed()]);
+        if want != self.ticking {
+            self.ticking = want;
+            unsafe {
+                if want {
+                    SetTimer(self.ctl, TIMER, live::INTERVAL, None);
+                } else {
+                    let _ = KillTimer(self.ctl, TIMER);
+                }
+            }
+        }
+    }
+
+    fn tick(&mut self) {
+        if self.paused || self.drag {
+            return;
+        }
+        let picked = self.live.look_at_slots(&self.cfg, &win::button_down);
+        if picked {
+            self.manual = None;
+        }
+        let i = self.displayed();
+        if self.live.look_at_fade(&self.cfg.profiles[i], &win::button_down) || picked {
+            self.refresh();
+        }
+    }
+
     fn refresh(&mut self) {
+        self.sync_timer();
         unsafe {
             if !self.visible() {
                 let _ = ShowWindow(self.overlay, SW_HIDE);
                 return;
             }
             let p = &self.cfg.profiles[self.displayed()];
-            let frame = render::render(p, self.drag);
+            let mut look = p.clone();
+            if !self.drag {
+                look.opacity *= self.live.strength(p);
+            }
+            let frame = render::render(&look, self.drag);
             let mons = win::monitors();
             let m = mons.get(p.monitor as usize).unwrap_or(&mons[0]);
             let x = m.cx() + p.offset_x - frame.w as i32 / 2;
@@ -116,7 +159,8 @@ impl App {
         self.cfg = Config::load();
     }
 
-    fn pause_hotkeys(&self) {
+    fn pause_hotkeys(&mut self) {
+        self.paused = true;
         unsafe {
             for id in HK_TOGGLE..=HK_SETTINGS {
                 let _ = UnregisterHotKey(self.ctl, id);
@@ -127,6 +171,7 @@ impl App {
     fn reload(&mut self) {
         self.cfg = Config::load();
         self.manual = None;
+        self.live.start_over(&self.cfg);
         self.register_hotkeys();
         self.sync_hook();
         if !self.drag {
@@ -179,6 +224,7 @@ impl App {
                 let _ = UnhookWinEvent(self.hook);
                 self.hook = HWINEVENTHOOK::default();
                 self.game = None;
+                self.live.set_front(&self.cfg, None);
             }
         }
     }
@@ -187,11 +233,9 @@ impl App {
         let mut pid = 0u32;
         unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
         let needs_name = self.cfg.hide_outside_games || (self.cfg.auto_switch && self.cfg.has_games());
-        self.game = if needs_name && pid != 0 {
-            win::exe_name(pid).and_then(|n| self.cfg.game_profile(&n))
-        } else {
-            None
-        };
+        let name = if needs_name && pid != 0 { win::exe_name(pid) } else { None };
+        self.game = name.as_ref().and_then(|n| self.cfg.game_profile(n));
+        self.live.set_front(&self.cfg, name.as_deref());
         self.manual = None;
     }
 
@@ -520,7 +564,17 @@ unsafe extern "system" fn ctl_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRE
             LRESULT(0)
         }
         win::MSG_RESUME_KEYS => {
-            with_app(|a| a.register_hotkeys());
+            with_app(|a| {
+                a.paused = false;
+                // The button that was just recorded may still be down.
+                a.live.start_over(&a.cfg);
+                a.register_hotkeys();
+                a.refresh();
+            });
+            LRESULT(0)
+        }
+        WM_TIMER if w.0 == TIMER => {
+            with_app(|a| a.tick());
             LRESULT(0)
         }
         WM_DESTROY => {
@@ -618,6 +672,9 @@ pub fn run() {
                 drag: false,
                 game: None,
                 manual: None,
+                live: Live::default(),
+                ticking: false,
+                paused: false,
                 overlay,
                 ctl,
                 hook: HWINEVENTHOOK::default(),
@@ -631,6 +688,7 @@ pub fn run() {
         with_app(|a| {
             a.register_hotkeys();
             a.sync_hook();
+            a.live.start_over(&a.cfg);
             a.refresh();
         });
 

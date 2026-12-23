@@ -33,6 +33,14 @@ Your game must run in **Borderless** or **Windowed** mode. Windows warning on fi
 > [!NOTE]
 > **Only see a small white "Pinpoint" box in the top left corner?** That was a bug in 2.0.0 and 2.0.1. Download the latest version and start it; it closes the stuck one by itself.
 
+## What's new in 2.3
+
+| | |
+|---|---|
+| ⌨️ **Loadouts** | A crosshair per key or mouse button, in a set per game. See [Loadouts](#loadouts). |
+| 🔗 **Share a loadout** | One code with the buttons and all of its crosshairs. |
+| 👁️ **See-through while you aim** | Hold a button and the crosshair fades. You choose the button and how much. |
+
 ## What's new in 2.2
 
 | | |
@@ -90,6 +98,8 @@ The **Update** button inside 1.x no longer works, because `crosshair.exe` is gon
 - 🎨 **Colors that stay visible.** One-click colors, any custom color, see-through, an outline, and a separate color for the dot.
 - 📐 **Pixel-perfect center.** Odd and even thicknesses are drawn symmetrically.
 - 🖱️ **Place it anywhere.** Drag it with the mouse or nudge it with the arrow keys. Works on every screen.
+- ⌨️ **Loadouts.** A crosshair per key or mouse button, in a set per game that you can share.
+- 👁️ **See-through while you aim.** Hold a button and the crosshair fades.
 - 🎮 **A crosshair per game.** It switches by itself when you tab into a game, and can hide everywhere else.
 - ↩️ **Undo and redo.** Try things out. `Ctrl + Z` brings it back.
 - ⌨️ **Shortcuts from anywhere.** Show/hide, next crosshair, move, open. Click a shortcut and press the new keys to change it.
@@ -141,6 +151,7 @@ Put `pinpoint` in a folder where it can stay, such as `~/.local/bin`. The welcom
 - **Shortcuts:** `Ctrl + Alt + 1` to `4`, because Linux uses `Ctrl + Alt + F1` itself.
 - **X11:** everything works, with or without a compositor.
 - **Wayland:** the crosshair is shown through XWayland, which almost every desktop has. Wayland does not let apps listen for global shortcuts, so add them in your system's keyboard settings with these commands: `pinpoint --toggle`, `pinpoint --next`, `pinpoint --move`, `pinpoint --open`, `pinpoint --quit`.
+- **Loadout and see-through buttons** work on X11, and on Wayland in games that run through XWayland, which is most of them.
 - **Games through Proton or Wine** are recognised by their `.exe` name, so a crosshair per game works the same as on Windows.
 - **Tray icon:** GNOME needs the *AppIndicator* extension to show it. The app works without it.
 - Updating needs `curl` and `tar`, which nearly every system has.
@@ -151,7 +162,7 @@ Put `pinpoint` in a folder where it can stay, such as `~/.local/bin`. The welcom
 2. Open it. macOS will stop it once, because the app is not signed with a paid Apple account: go to **System Settings → Privacy & Security** and press **Open Anyway**.
 3. Pinpoint lives in the menu bar, at the top right.
 
-The shortcuts are `Ctrl + Option + 1` to `4`. Pinpoint needs no special permissions. Use a game's borderless or windowed mode; a game that takes over the whole display can hide the crosshair.
+The shortcuts are `Ctrl + Option + 1` to `4`. Pinpoint asks for no special permissions. Use a game's borderless or windowed mode; a game that takes over the whole display can hide the crosshair.
 
 ## Windows warnings
 
@@ -213,6 +224,22 @@ Open it with **Editor** on the left, or **Open in editor** on any crosshair.
 2. Start your game, then pick it under **Pick an open program**, or type its program name (for example `cs2.exe`).
 3. Turn on **Only show the crosshair in my games** if you want it gone everywhere else.
 
+### Loadouts
+
+A loadout gives every button its own crosshair: press `1` for your rifle, `2` for your shotgun, and the crosshair changes with you.
+
+1. Open **Loadouts** on the left and pick your game, or **Another game**.
+2. Press **+ Add a button**, then press the key or mouse button. Combinations such as `Shift + 1` work too.
+3. Choose which crosshair it shows. **Edit** opens that crosshair in the editor.
+
+The loadout turns on by itself when its game is in front and starts with its first crosshair. **Use it everywhere** also turns it on in other programs. Your game still gets every press. The scroll wheel can't be used as a button.
+
+**Share** copies a code that starts with `XL1:`. Your friend pastes it under **Loadouts** and gets the buttons, the games and all crosshairs. Your own PNG pictures are not included.
+
+### See-through while you aim
+
+Open the **Color** tab of a crosshair and turn on **See-through while you press a button**. Click the button to record another one, and choose how much stays visible. **Press to switch** is for games where you press once to aim.
+
 ### Codes
 
 - **Share:** **More → Copy share code** and send it. Codes start with `XH1:`.
@@ -226,7 +253,8 @@ Pinpoint is built to look like a normal desktop program to any game and anti-che
 |---|---|
 | Draw one transparent, click-through window on top of your screen | Inject a DLL or hook into any game |
 | Read the foreground program's name from the system process list | Open a handle to a game process or read its memory |
-| Register shortcuts with the standard `RegisterHotKey` call | Install a keyboard or mouse hook |
+| Register shortcuts with the standard `RegisterHotKey` call | Install a keyboard or mouse hook, or take keys away from your game |
+| Check whether the buttons *you recorded* are down, only while a loadout or see-through button is in use | See or store what you type |
 | Listen for foreground window changes, only when a feature needs it | Capture your screen or hide itself from capture |
 | Ask GitHub if there's a new version (optional, only while the window is open) | Download or replace anything until you press **Update** |
 | Make a desktop or Start menu shortcut, only when you say yes | Add itself to startup or anywhere else without asking |

@@ -2,9 +2,11 @@
 //! hotkeys. Event driven: it sleeps until the X server or another part of the
 //! app has something to say, and uses no CPU while idle.
 
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use ksni::blocking::TrayMethods;
 use rustix::event::{poll, PollFd, PollFlags};
@@ -12,12 +14,14 @@ use x11rb::connection::{Connection, RequestConnection};
 use x11rb::protocol::randr::{self, ConnectionExt as _};
 use x11rb::protocol::shape::{self, ConnectionExt as _};
 use x11rb::protocol::xfixes::{self, ConnectionExt as _};
+use x11rb::protocol::xinput::ConnectionExt as _;
 use x11rb::protocol::xproto::*;
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 
 use xh::config::Hotkey;
+use xh::live;
 use xh::render::{self, Frame};
 use xh::state::State;
 use xh::{linux, sys};
@@ -49,6 +53,11 @@ struct Overlay {
     size: (u16, u16),
     /// Keys taken from the system: key code, modifiers, what it does.
     keys: Vec<(u8, u16, Action)>,
+    /// Where the keys that can be recorded are on this keyboard.
+    places: HashMap<String, Vec<u8>>,
+    /// The mouse can be asked about its side buttons (XInput 2).
+    side_buttons: bool,
+    looked: Instant,
     /// The last key that was let go, to recognise a key that is held down.
     released: (u8, u32),
     /// Mouse and window place when a drag began.
@@ -79,6 +88,25 @@ fn keysym(name: &str) -> Option<u32> {
         n if n.len() == 1 && n.as_bytes()[0].is_ascii_alphanumeric() => n.as_bytes()[0].to_ascii_lowercase() as u32,
         n => 0xffbd + n.strip_prefix('F')?.parse::<u32>().ok().filter(|i| (1..=12).contains(i))?,
     })
+}
+
+/// Every key that counts as this one (`config::button_names`).
+fn keysyms(name: &str) -> Vec<u32> {
+    match name {
+        "Shift" => vec![0xffe1, 0xffe2],
+        "Ctrl" => vec![0xffe3, 0xffe4],
+        "Alt" => vec![0xffe9, 0xffea],
+        "Space" => vec![0x20],
+        "Tab" => vec![0xff09],
+        "Enter" => vec![0xff0d, 0xff8d],
+        "Backspace" => vec![0xff08],
+        n => match n.as_bytes() {
+            // A digit counts on the number pad too.
+            [d @ b'0'..=b'9'] => vec![*d as u32, 0xffb0 + (*d - b'0') as u32],
+            [c] if c.is_ascii_punctuation() => vec![*c as u32],
+            _ => keysym(n).into_iter().collect(),
+        },
+    }
 }
 
 impl Overlay {
@@ -116,6 +144,7 @@ impl Overlay {
         if c.extension_information(randr::X11_EXTENSION_NAME)?.is_some() {
             c.randr_select_input(root, randr::NotifyMask::SCREEN_CHANGE)?;
         }
+        let side_buttons = c.xinput_xi_query_version(2, 2).ok().and_then(|r| r.reply().ok()).is_some();
         let active_window = linux::atom(&c, "_NET_ACTIVE_WINDOW");
         let window_list = linux::atom(&c, "_NET_CLIENT_LIST");
         Ok(Self {
@@ -129,6 +158,9 @@ impl Overlay {
             at: (0, 0),
             size: (1, 1),
             keys: Vec::new(),
+            places: HashMap::new(),
+            side_buttons,
+            looked: Instant::now(),
             released: (0, 0),
             grip: None,
             tray: None,
@@ -144,14 +176,24 @@ impl Overlay {
             self.c.unmap_window(self.win)?;
             return Ok(self.c.flush()?);
         }
-        let f = render::render(self.state.profile(), self.state.moving);
+        // Without a compositor there is no real transparency: the window is
+        // cut out around the crosshair instead.
+        let composited = self.c.get_selection_owner(self.compositor)?.reply()?.owner != x11rb::NONE;
+        let strength = self.state.strength();
+        let mut look = self.state.profile().clone();
+        if composited {
+            look.opacity *= strength;
+        }
+        let f = render::render(&look, self.state.moving);
         let (cx, cy) = self.state.center(&linux::monitors_of(&self.c, self.root));
         self.at = (cx - f.w as i32 / 2, cy - f.h as i32 / 2);
         self.size = (f.w as u16, f.h as u16);
-        self.show(&f)
+        let cut = (!composited && !self.state.moving).then(|| solid_runs(&f, strength));
+        self.show(&f, cut)
     }
 
-    fn show(&self, f: &Frame) -> Res<()> {
+    /// `cut`: the parts of the picture to show, or everything.
+    fn show(&self, f: &Frame, cut: Option<Vec<Rectangle>>) -> Res<()> {
         let c = &self.c;
         let (w, h) = self.size;
         // The picture becomes the background of the window, so the X server
@@ -167,14 +209,10 @@ impl Overlay {
         c.change_window_attributes(self.win, &ChangeWindowAttributesAux::new().background_pixmap(pixmap))?;
         c.free_pixmap(pixmap)?;
 
-        // Without a compositor there is no real transparency: cut the window
-        // out around the crosshair instead.
-        let composited = c.get_selection_owner(self.compositor)?.reply()?.owner != x11rb::NONE;
-        if composited || self.state.moving {
-            c.shape_mask(shape::SO::SET, shape::SK::BOUNDING, self.win, 0, 0, x11rb::NONE)?;
-        } else {
-            c.shape_rectangles(shape::SO::SET, shape::SK::BOUNDING, ClipOrdering::UNSORTED, self.win, 0, 0, &solid_runs(f))?;
-        }
+        match cut {
+            None => c.shape_mask(shape::SO::SET, shape::SK::BOUNDING, self.win, 0, 0, x11rb::NONE)?,
+            Some(runs) => c.shape_rectangles(shape::SO::SET, shape::SK::BOUNDING, ClipOrdering::UNSORTED, self.win, 0, 0, &runs)?,
+        };
         // Every click goes to what is below, except while moving.
         if self.state.moving {
             c.shape_mask(shape::SO::SET, shape::SK::INPUT, self.win, 0, 0, x11rb::NONE)?;
@@ -229,7 +267,44 @@ impl Overlay {
             }
             self.keys.push((code, mods, action));
         }
+        let place = |name: String| {
+            let syms = keysyms(&name);
+            let codes = map.keysyms.chunks(per).enumerate().filter(|(_, k)| k.iter().any(|s| syms.contains(s))).map(|(i, _)| first + i as u8).collect();
+            (name, codes)
+        };
+        self.places = xh::config::button_names().into_iter().filter(|n| !n.starts_with("Mouse")).map(place).collect();
         Ok(self.c.flush()?)
+    }
+
+    /// Looks at the recorded buttons. This asks the X server which keys are
+    /// down; nothing is grabbed, so the game gets every press as usual.
+    fn look(&mut self) -> Res<()> {
+        if !self.state.wants_buttons() || self.looked.elapsed() < Duration::from_millis(live::INTERVAL as u64) {
+            return Ok(());
+        }
+        self.looked = Instant::now();
+        let keys = self.c.query_keymap()?;
+        // Bit n is mouse button n. Device 2 is always the main pointer.
+        let mouse = if self.side_buttons {
+            let r = self.c.xinput_xi_query_pointer(self.root, 2u16)?.reply()?;
+            r.buttons.first().copied().unwrap_or(0)
+        } else {
+            (u16::from(self.c.query_pointer(self.root)?.reply()?.mask) as u32 >> 8 & 31) << 1
+        };
+        let keys = keys.reply()?.keys;
+        let places = &self.places;
+        let down = |name: &str| match name {
+            "Mouse1" => mouse & 1 << 1 != 0,
+            "Mouse2" => mouse & 1 << 3 != 0,
+            "Mouse3" => mouse & 1 << 2 != 0,
+            "Mouse4" => mouse & 1 << 8 != 0,
+            "Mouse5" => mouse & 1 << 9 != 0,
+            _ => places.get(name).is_some_and(|v| v.iter().any(|c| keys[*c as usize / 8] & 1 << (c % 8) != 0)),
+        };
+        if self.state.look_at_buttons(&down) {
+            self.refresh()?;
+        }
+        Ok(())
     }
 
     // --------------------------------------------------------------- actions
@@ -285,8 +360,15 @@ impl Overlay {
             sys::MSG_NEXT => self.act(Action::Next)?,
             sys::MSG_DRAG => self.act(Action::Move)?,
             sys::MSG_SETTINGS => self.act(Action::Open)?,
-            sys::MSG_PAUSE_KEYS => self.release_keys()?,
-            sys::MSG_RESUME_KEYS => self.take_keys()?,
+            sys::MSG_PAUSE_KEYS => {
+                self.state.pause(true);
+                self.release_keys()?;
+            }
+            sys::MSG_RESUME_KEYS => {
+                self.state.pause(false);
+                self.take_keys()?;
+                self.refresh()?;
+            }
             _ => {
                 if let Some(i) = m.strip_prefix(sys::MSG_PICK).and_then(|i| i.parse().ok()) {
                     self.state.pick(i);
@@ -351,6 +433,7 @@ impl Overlay {
                     return Ok(());
                 }
             }
+            self.look()?;
             self.c.flush()?;
             // Waiting for an answer can also read events into memory, so the
             // queue has to be empty right before going to sleep.
@@ -363,7 +446,10 @@ impl Overlay {
                 continue;
             }
             let mut fds = [PollFd::new(self.c.stream(), PollFlags::IN), PollFd::new(wake, PollFlags::IN)];
-            match poll(&mut fds, None) {
+            // Sleeps until something happens, or until it is time to look at
+            // the recorded buttons again.
+            let nap = rustix::event::Timespec { tv_sec: 0, tv_nsec: live::INTERVAL as i64 * 1_000_000 };
+            match poll(&mut fds, self.state.wants_buttons().then_some(&nap)) {
                 Err(rustix::io::Errno::INTR) | Ok(_) => {}
                 Err(e) => return Err(e.into()),
             }
@@ -374,9 +460,13 @@ impl Overlay {
     }
 }
 
-/// The solid parts of a picture, as one rectangle per run of pixels.
-fn solid_runs(f: &Frame) -> Vec<Rectangle> {
-    let solid = |x: u32, y: u32| f.rgba[((y * f.w + x) * 4 + 3) as usize] >= 128;
+/// The solid parts of a picture, as one rectangle per run of pixels. With a
+/// `strength` below 1 a fine pattern of pixels is left out, which looks
+/// see-through.
+fn solid_runs(f: &Frame, strength: f32) -> Vec<Rectangle> {
+    const PATTERN: [[u32; 4]; 4] = [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]];
+    let keep = (strength * 16.0).round() as u32;
+    let solid = |x: u32, y: u32| f.rgba[((y * f.w + x) * 4 + 3) as usize] >= 128 && PATTERN[y as usize % 4][x as usize % 4] < keep;
     let mut out = Vec::new();
     for y in 0..f.h {
         let mut x = 0;
@@ -390,6 +480,10 @@ fn solid_runs(f: &Frame) -> Vec<Rectangle> {
             }
             x += 1;
         }
+    }
+    // More than one request to the X server can hold: leave the pattern out.
+    if out.len() > 30_000 && keep > 0 && keep < 16 {
+        return solid_runs(f, 1.0);
     }
     out
 }
@@ -499,12 +593,17 @@ mod tests {
             assert!(keysym(&k).is_some(), "{k}");
         }
         assert_eq!((keysym("F1"), keysym("F12"), keysym("A"), keysym("F13")), (Some(0xffbe), Some(0xffc9), Some(0x61), None));
+        for k in xh::config::button_names() {
+            assert!(k.starts_with("Mouse") || !keysyms(&k).is_empty(), "{k}");
+        }
     }
 
     #[test]
     fn the_cut_out_follows_the_crosshair() {
         let f = render::render(&xh::config::default_profiles()[0], false);
-        let area: u32 = solid_runs(&f).iter().map(|r| r.width as u32).sum();
+        let count = |strength| solid_runs(&f, strength).iter().map(|r| r.width as u32).sum::<u32>();
+        let area = count(1.0);
+        assert!(count(0.0) == 0 && count(0.5) > area / 4 && count(0.5) < area * 3 / 4);
         assert_eq!(area as usize, f.rgba.chunks(4).filter(|p| p[3] >= 128).count());
         assert!(area > 0);
     }

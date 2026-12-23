@@ -49,4 +49,42 @@ check "the window opens" "kill -0 $ui"; kill $ui; sleep 1
 sleep 5; screencapture -x "$out/4-editor.png"; kill $ui
 "$app" --quit; sleep 2
 check "pinpoint --quit" "! kill -0 $pid 2>/dev/null"
+
+# Real key presses. Sending them can need a permission that a build server may
+# not have, so these are only reported.
+cat > /tmp/press.swift <<'SWIFT'
+import CoreGraphics
+import Foundation
+let key = CGKeyCode(CommandLine.arguments[1])!
+for down in [true, false] {
+  CGEvent(keyboardEventSource: nil, virtualKey: key, keyDown: down)?.post(tap: .cghidEventTap)
+  usleep(150000)
+}
+SWIFT
+swiftc -o /tmp/press /tmp/press.swift || exit 1
+sed -i '' '/^loadouts = /d; s/^active = .*/active = 0/' "$cfg"
+cat >> "$cfg" <<TOML
+
+[[loadouts]]
+name = "Test"
+everywhere = true
+[[loadouts.slots]]
+crosshair = 1
+key = { ctrl = false, alt = false, shift = false, key = "1" }
+[[loadouts.slots]]
+crosshair = 3
+key = { ctrl = false, alt = false, shift = false, key = "2" }
+TOML
+"$app" --background & pid=$!
+sleep 3
+width() { /tmp/windows $pid 2>/dev/null | cut -d' ' -f3; }
+one=$(width); /tmp/press 19; sleep 1; two=$(width); /tmp/press 18; sleep 1; back=$(width)
+echo "info  loadout buttons: width $one, after 2: $two, after 1: $back"
+a=$(cpu); sleep 20; b=$(cpu)
+used=$(echo "$a $b" | awk '{split($1,x,":"); split($2,y,":"); printf "%d", (y[1]*60+y[2]-x[1]*60-x[2])*100+0.5}')
+check "hardly any CPU while looking at buttons ($used hundredths of a second in 20 s)" "[ $used -le 60 ]"
+check "it still runs" "kill -0 $pid"
+"$app" --settings --modal none --page loadouts & ui=$!
+sleep 5; screencapture -x "$out/5-loadouts.png"; kill $ui
+"$app" --quit
 exit $failed

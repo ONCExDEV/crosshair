@@ -161,7 +161,7 @@ fn it_stays_dark_on_a_light_system() {
 fn every_letter_in_the_window_can_be_drawn() {
     let r = Robot::new(Page::Crosshair);
     for family in [FontFamily::Proportional, bold_family()] {
-        for c in "Aa09%°←↑↓↔↕✔".chars() {
+        for c in "Aa09%°←↑→↓↔↕✔".chars() {
             assert!(r.ctx.fonts(|f| f.has_glyph(&FontId::new(14.0, family.clone()), c)), "{c} in {family}");
         }
     }
@@ -475,17 +475,152 @@ fn the_explorer_searches_filters_and_adds() {
     assert!(r.app.page == Page::Explorer, "you can keep browsing");
 }
 
-/// Random clicking and typing must never crash the editor.
+impl Robot {
+    /// Clicks the middle of a piece of text in the window.
+    fn click_text(&mut self, text: &str) {
+        self.click_nth(text, 0);
+    }
+
+    fn click_nth(&mut self, text: &str, n: usize) {
+        let p = self.find(text).get(n).copied().unwrap_or_else(|| panic!("\"{text}\" is not in the window"));
+        self.step(0.6, vec![Event::PointerMoved(p)]);
+        self.step(0.02, vec![self.button(p, true)]);
+        self.step(0.02, vec![self.button(p, false)]);
+        self.frames(2);
+    }
+
+    /// Where this exact text is, from top to bottom.
+    fn find(&mut self, text: &str) -> Vec<Pos2> {
+        fn walk(s: &egui::Shape, clip: Rect, text: &str, out: &mut Vec<Pos2>) {
+            match s {
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, clip, text, out)),
+                egui::Shape::Text(t) if t.galley.text() == text => {
+                    let c = t.visual_bounding_rect().center();
+                    if clip.contains(c) {
+                        out.push(c);
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.time += 0.02;
+        let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1160.0, 780.0))), time: Some(self.time), focused: true, ..Default::default() };
+        let ctx = self.ctx.clone();
+        let out = ctx.run(input, |ctx| self.app.show(ctx));
+        let mut found = Vec::new();
+        out.shapes.iter().for_each(|s| walk(&s.shape, s.clip_rect, text, &mut found));
+        found.sort_by(|a, b| a.y.total_cmp(&b.y));
+        found
+    }
+
+    fn mouse(&mut self, button: PointerButton) {
+        for pressed in [true, false] {
+            self.step(0.02, vec![Event::PointerButton { pos: pos2(600.0, 400.0), button, pressed, modifiers: self.mods }]);
+        }
+        self.frames(2);
+    }
+}
+
 #[test]
-fn random_input_never_breaks_it() {
+fn making_sharing_and_adding_a_loadout() {
+    let mut r = Robot::new(Page::Crosshair);
+    r.click_text("Loadouts");
+    r.click_text("Fortnite");
+    assert_eq!(r.app.cfg.loadouts[0].games, ["FortniteClient-Win64-Shipping.exe"]);
+    r.click_text("+  Add a button");
+    assert!(r.app.rec.is_some(), "the click itself is not recorded");
+    r.key(Key::Num1);
+    r.click_text("+  Add a button");
+    r.mouse(PointerButton::Extra1);
+    r.click_text("+  Add a button");
+    r.key_with(Key::Num1, Modifiers::SHIFT);
+    let keys = |r: &Robot| r.app.cfg.loadouts[0].slots.iter().map(|s| loadouts::button_text(&s.key)).collect::<Vec<_>>();
+    assert_eq!(keys(&r), ["1", "Mouse side button 1", "Shift + 1"]);
+    let ids: Vec<u32> = r.app.cfg.loadouts[0].slots.iter().map(|s| s.crosshair).collect();
+    assert!(ids[0] != ids[1] && ids[1] != ids[2] && !ids.contains(&0), "each has its own crosshair");
+
+    // The same button twice, and Esc.
+    r.click_text("+  Add a button");
+    r.key(Key::Num1);
+    r.click_text("+  Add a button");
+    r.key(Key::Escape);
+    assert_eq!(keys(&r).len(), 3);
+    // Changing one: Shift on its own, then a button another row has.
+    r.click_text("Shift + 1");
+    for mods in [Modifiers::SHIFT, Modifiers::NONE] {
+        r.mods = mods;
+        r.frames(2);
+    }
+    assert_eq!(keys(&r)[2], "Shift");
+    r.click_text("Shift");
+    r.key(Key::Num1);
+    assert_eq!(keys(&r), ["Not set", "Mouse side button 1", "1"]);
+
+    r.click_text("Share");
+    let code = r.copied.clone();
+    assert!(code.starts_with("XL1:"));
+    r.click_text("Delete");
+    assert!(r.app.cfg.loadouts.is_empty());
+    r.app.pending_history = Some(History::Undo);
+    r.frames(2);
+    assert_eq!(r.app.cfg.loadouts.len(), 1, "undo brings it back");
+    r.app.code_text = code;
+    let mut changed = false;
+    r.app.import_code(&mut changed);
+    assert!(changed && r.app.page == Page::Loadouts);
+    assert_eq!((r.app.cfg.loadouts.len(), r.app.lo, r.app.cfg.profiles.len()), (2, 1, 5), "known crosshairs are used again");
+
+    // Into the editor and back.
+    r.click_nth("Edit", 1);
+    assert!(r.app.page == Page::Editor);
+    r.click_text("←  Done");
+    assert!(r.app.page == Page::Loadouts);
+}
+
+#[test]
+fn recording_the_see_through_button() {
+    let mut r = Robot::new(Page::Crosshair);
+    r.app.cfg.profiles[0].fade = true;
+    r.click_text("Color");
+    r.click_text("Right mouse button");
+    r.mouse(PointerButton::Middle);
+    assert_eq!(r.app.cfg.profiles[0].fade_key, Hotkey::just("Mouse3"));
+    // Letters are tools in the editor, but not while recording.
+    r.app.open_editor();
+    r.frames(3);
+    r.click_text("Whole crosshair");
+    for title in ["One color for everything", "Size and turn", "Glow", "Outline"] {
+        r.click_text(title);
+    }
+    r.click_text("Middle mouse button");
+    let tool = r.app.ed.tool;
+    r.key(Key::E);
+    assert_eq!(r.app.cfg.profiles[0].fade_key, Hotkey::just("E"));
+    assert!(r.app.ed.tool == tool);
+}
+
+#[test]
+fn the_news_shows_once() {
+    let mut r = Robot::new(Page::Crosshair);
+    (r.app.cfg.welcome_done, r.app.modal) = (false, Modal::Welcome);
+    r.frames(3);
+    r.click_text("Got it");
+    assert!(r.app.modal == Modal::News, "new users see it after the welcome");
+    r.frames(3);
+    r.click_text("Make a loadout");
+    assert!(r.app.modal == Modal::None && r.app.page == Page::Loadouts);
+    assert_eq!(r.app.cfg.news_seen, config::NEWS);
+}
+
+/// Random clicking and typing must never crash the editor.
+fn random_input(mut seed: u64) {
     let mut r = Robot::new(Page::Editor);
-    let mut seed = 12345u64;
     let mut dice = move |n: u64| {
         seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
         (seed >> 33) % n
     };
     let keys = [Key::V, Key::A, Key::P, Key::L, Key::B, Key::R, Key::O, Key::G, Key::S, Key::C, Key::X, Key::E, Key::F, Key::I, Key::Delete, Key::Escape, Key::Enter, Key::ArrowUp, Key::OpenBracket, Key::CloseBracket];
-    for _ in 0..1500 {
+    for _ in 0..400 {
         let mods = [Modifiers::NONE, Modifiers::NONE, Modifiers::NONE, Modifiers::SHIFT, Modifiers::ALT, CTRL][dice(6) as usize];
         let mut spot = || (dice(60) as f32 - 30.0, dice(50) as f32 - 25.0);
         let (a, b) = (spot(), spot());
@@ -517,4 +652,25 @@ fn random_input_never_breaks_it() {
         p.sanitize();
         render::render(&p, false);
     }
+}
+
+// In parts, so they run at the same time.
+#[test]
+fn random_input_never_breaks_it_1() {
+    random_input(12345);
+}
+
+#[test]
+fn random_input_never_breaks_it_2() {
+    random_input(777);
+}
+
+#[test]
+fn random_input_never_breaks_it_3() {
+    random_input(2024);
+}
+
+#[test]
+fn random_input_never_breaks_it_4() {
+    random_input(98765);
 }

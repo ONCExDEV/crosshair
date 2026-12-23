@@ -8,6 +8,7 @@
 
 mod editor;
 mod explorer;
+mod loadouts;
 #[cfg(test)]
 mod tests;
 
@@ -17,7 +18,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime};
 
 use eframe::egui::{self, pos2, vec2, Align, Align2, Color32, FontFamily, FontId, Layout, Pos2, Rect, RichText, Sense, Stroke, TextStyle, Ui};
-use xh::config::{self, Config, Hotkey, Hotkeys, Profile};
+use xh::config::{self, Config, Hotkey, Hotkeys, Loadout, Profile};
 use xh::shortcut::{self, Place, PLACES};
 use xh::{render, sys, update, APP_NAME};
 
@@ -70,6 +71,7 @@ enum Page {
     Crosshair,
     Explorer,
     Editor,
+    Loadouts,
     Settings,
 }
 
@@ -88,6 +90,8 @@ enum Modal {
     Welcome,
     /// "Add shortcuts?" on its own, for people who already saw the welcome.
     Shortcuts,
+    /// "What's new", once after an update and once for new users.
+    News,
 }
 
 enum Upd {
@@ -116,8 +120,9 @@ enum History {
     Redo,
 }
 
-/// What undo/redo restores: the crosshair list and which one is in use.
-type Snapshot = (Vec<Profile>, usize);
+/// What undo/redo restores: the crosshair list, which one is in use, and the
+/// loadouts.
+type Snapshot = (Vec<Profile>, usize, Vec<Loadout>);
 
 #[derive(Clone, Copy, PartialEq)]
 enum Part {
@@ -183,6 +188,16 @@ struct App {
     mons: Vec<sys::MonitorInfo>,
     /// Title of the shortcut row that is waiting for a key press.
     listening: Option<String>,
+    /// The dialog that waits for a key or mouse button.
+    rec: Option<loadouts::Recorder>,
+    /// The loadout that is open.
+    lo: usize,
+    /// Where the editor goes back to.
+    ed_back: Page,
+    /// Show the preview see-through, as it is while the button is held.
+    peek: bool,
+    /// Ask about shortcuts after "What's new".
+    ask_shortcuts: bool,
     focus_name: bool,
     toast: Option<(String, Instant)>,
 
@@ -270,6 +285,11 @@ impl App {
             code_error: String::new(),
             mons: sys::monitors(),
             listening: None,
+            rec: None,
+            lo: 0,
+            ed_back: Page::Crosshair,
+            peek: false,
+            ask_shortcuts: false,
             focus_name: false,
             toast: None,
             upd: Upd::Idle,
@@ -294,6 +314,10 @@ impl App {
         if !welcome && !app.cfg.shortcuts_asked && app.want_shortcut.iter().any(|w| *w) {
             app.modal = Modal::Shortcuts;
         }
+        if !welcome && app.cfg.news_seen < config::NEWS {
+            app.ask_shortcuts = app.modal == Modal::Shortcuts;
+            app.modal = Modal::News;
+        }
         if app.cfg.check_updates {
             app.spawn_check(ctx);
         }
@@ -303,6 +327,7 @@ impl App {
             Some("settings") => Page::Settings,
             Some("explorer") => Page::Explorer,
             Some("editor") => Page::Editor,
+            Some("loadouts") => Page::Loadouts,
             _ => Page::Crosshair,
         };
         if let Some(t) = arg("--tool").and_then(|t| editor::tool_named(&t)) {
@@ -319,6 +344,7 @@ impl App {
             Some("gallery") => app.modal = Modal::Gallery,
             Some("welcome") => app.modal = Modal::Welcome,
             Some("shortcuts") => app.modal = Modal::Shortcuts,
+            Some("news") => app.modal = Modal::News,
             Some("none") => app.modal = Modal::None,
             _ => {}
         }
@@ -547,7 +573,7 @@ impl App {
     // ---------------------------------------------------------- undo/redo
 
     fn snapshot(&self) -> Snapshot {
-        (self.cfg.profiles.clone(), self.cfg.active)
+        (self.cfg.profiles.clone(), self.cfg.active, self.cfg.loadouts.clone())
     }
 
     /// Everything that happens during one mouse press is one step. So are
@@ -575,9 +601,10 @@ impl App {
             History::Redo => (&mut self.redo, &mut self.undo),
         };
         let Some(s) = from.pop() else { return false };
-        to.push((self.cfg.profiles.clone(), self.cfg.active));
+        to.push((self.cfg.profiles.clone(), self.cfg.active, self.cfg.loadouts.clone()));
         self.cfg.profiles = s.0;
         self.cfg.active = s.1;
+        self.cfg.loadouts = s.2;
         self.cfg.sanitize();
         self.sel = self.sel.min(self.cfg.profiles.len() - 1);
         self.last_edit = None;
@@ -609,6 +636,7 @@ impl App {
     /// smooth when shown at 2x.
     fn thumb(&mut self, ctx: &egui::Context, p: &Profile) -> (egui::TextureId, egui::Vec2) {
         let mut q = p.clone();
+        q.id = 0;
         q.name.clear();
         q.games.clear();
         let scale = 2.0 * ctx.pixels_per_point();
@@ -623,7 +651,8 @@ impl App {
     // ---------------------------------------------------------- actions
 
     fn add_profile(&mut self, p: Profile, changed: &mut bool) {
-        self.cfg.profiles.push(p);
+        self.cfg.profiles.push(Profile { id: 0, ..p });
+        self.cfg.give_ids();
         self.sel = self.cfg.profiles.len() - 1;
         self.cfg.active = self.sel;
         self.page = Page::Crosshair;
@@ -653,7 +682,9 @@ impl App {
                 let mut p = self.cfg.profiles[i].clone();
                 p.name = format!("{} copy", p.name);
                 p.games.clear();
+                p.id = 0;
                 self.cfg.profiles.insert(i + 1, p);
+                self.cfg.give_ids();
                 self.cfg.active = i + 1;
                 self.sel = i + 1;
                 self.page = Page::Crosshair;
@@ -688,6 +719,9 @@ impl App {
     }
 
     fn import_code(&mut self, changed: &mut bool) {
+        if self.import_loadout(changed) {
+            return;
+        }
         match config::import_any(&self.code_text) {
             Some(p) => {
                 let name = p.name.clone();
@@ -697,7 +731,7 @@ impl App {
                 self.modal = Modal::None;
                 self.toast(format!("Added \"{name}\""));
             }
-            None => self.code_error = "That code doesn't work. Paste a Pinpoint code (XH1:...) or a Valorant code (0;P;...).".into(),
+            None => self.code_error = "That code doesn't work. Paste a Pinpoint code (XH1:... or XL1:...) or a Valorant code (0;P;...).".into(),
         }
     }
 
@@ -740,6 +774,9 @@ impl App {
         }
         if nav_row(ui, "Editor", Nav::Editor, false).on_hover_text("Draw and change every detail of this crosshair").clicked() {
             self.open_editor();
+        }
+        if nav_row(ui, "Loadouts", Nav::Loadouts, self.page == Page::Loadouts).on_hover_text("A crosshair per key, in a set per game").clicked() {
+            self.page = Page::Loadouts;
         }
         ui.add_space(12.0);
 
@@ -829,7 +866,9 @@ impl App {
             let c = rect.center() - s / 2.0;
             let min = pos2((c.x * ppp).round() / ppp, (c.y * ppp).round() / ppp);
             let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
-            painter.image(t.id(), Rect::from_min_size(min, s), uv, Color32::WHITE);
+            let p = &self.cfg.profiles[self.sel];
+            let left = if self.peek && p.fade { p.fade_to } else { 1.0 };
+            painter.image(t.id(), Rect::from_min_size(min, s), uv, Color32::WHITE.gamma_multiply(left));
         }
 
         // Background colors and zoom, under the preview.
@@ -959,6 +998,7 @@ impl App {
         }
         ui.add_space(8.0);
         self.preview(ui, changed);
+        self.peek = false;
         ui.add_space(12.0);
         seg(ui, &mut self.tab, &[(Tab::Shape, "Shape"), (Tab::Color, "Color"), (Tab::Position, "Position"), (Tab::Games, "Games")]);
         ui.add_space(6.0);
@@ -1106,6 +1146,22 @@ impl App {
                 }
             });
         });
+        let top = ui.cursor().min.y;
+        let mut record = false;
+        part_card_toggle(ui, "See-through while you press a button", "For example while you aim, so you can see what is behind it", &mut p.fade, changed, |ui, ch| {
+            row(ui, "Button", "Any key or mouse button", |ui| record = loadouts::button_box(ui, &p.fade_key, 210.0));
+            row(ui, "What stays visible", "0% hides it, 100% changes nothing", |ui| {
+                let mut pct = (p.fade_to * 100.0).round() as u32;
+                if slider(ui, &mut pct, 0..=100, " %") {
+                    p.fade_to = pct as f32 / 100.0;
+                    *ch = true;
+                }
+            });
+            row(ui, "Press to switch", "On: press once to fade, again to come back. Off: hold it.", |ui| *ch |= toggle(ui, &mut p.fade_switch));
+        });
+        // The preview shows it while the mouse is on this card.
+        let area = Rect::from_x_y_ranges(ui.max_rect().x_range(), (top + 8.0)..=ui.cursor().min.y);
+        self.peek = ui.rect_contains_pointer(area);
         part_card_toggle(ui, "Outline", "A thin border that keeps it visible on any background", &mut p.outline, changed, |ui, ch| {
             row(ui, "Thickness", "", |ui| *ch |= slider(ui, &mut p.outline_thick, 1..=6, " px"));
             row(ui, "Color", "", |ui| {
@@ -1130,12 +1186,16 @@ impl App {
             });
         });
         p.glow = glow;
+        let what = loadouts::For::Fade(self.sel);
         if p.dot && !p.use_image && !p.custom {
             part_card_toggle(ui, "Different dot color", "Make the dot stand out from the rest", &mut p.dot_own_color, changed, |ui, ch| {
                 ui.add_space(6.0);
                 *ch |= swatch_row(ui, &mut p.dot_color, &SWATCHES);
                 ui.add_space(6.0);
             });
+        }
+        if record {
+            self.record_button(ui.ctx(), what);
         }
     }
 
@@ -1206,56 +1266,8 @@ impl App {
             }
             ui.add_space(6.0);
         }
-        let p = &mut self.cfg.profiles[self.sel];
-        let mut remove = None;
-        part_card(ui, "Games for this crosshair", "", |ui| {
-            if p.games.is_empty() {
-                row(ui, "No games yet", "Add one below", |_| {});
-            }
-            for (i, g) in p.games.iter().enumerate() {
-                row(ui, g, "", |ui| {
-                    if ui.button("Remove").clicked() {
-                        remove = Some(i);
-                    }
-                });
-            }
-        });
-        part_card(ui, "Add a game", "", |ui| {
-            row(ui, "Pick an open program", "Start your game first, then pick it here", |ui| {
-                if ui.button("Refresh").on_hover_text("Update the list of open programs").clicked() {
-                    self.running = sys::running_apps();
-                }
-                egui::ComboBox::from_id_salt("running").width(200.0).selected_text("Choose...").show_ui(ui, |ui| {
-                    if self.running.is_empty() {
-                        ui.label("No open programs found");
-                    }
-                    for n in &self.running {
-                        if ui.selectable_label(false, n).clicked() && !p.games.iter().any(|g| g.eq_ignore_ascii_case(n)) {
-                            p.games.push(n.clone());
-                            *changed = true;
-                        }
-                    }
-                });
-            });
-            row(ui, "Or type the program name", &format!("For example {}", sys::GAME_EXAMPLE), |ui| {
-                let can_add = !self.new_game.trim().is_empty();
-                let add = ui.add_enabled(can_add, egui::Button::new("Add")).clicked();
-                let resp = ui.add(egui::TextEdit::singleline(&mut self.new_game).hint_text(sys::GAME_EXAMPLE).desired_width(170.0));
-                let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                if (add || enter) && can_add {
-                    let name = sys::game_name(&self.new_game);
-                    if !p.games.iter().any(|g| g.eq_ignore_ascii_case(&name)) {
-                        p.games.push(name);
-                        *changed = true;
-                    }
-                    self.new_game.clear();
-                }
-            });
-        });
-        if let Some(i) = remove {
-            p.games.remove(i);
-            *changed = true;
-        }
+        let games = &mut self.cfg.profiles[self.sel].games;
+        *changed |= loadouts::games_cards(ui, "Games for this crosshair", games, &mut self.running, &mut self.new_game);
         card(ui, |ui| {
             row(ui, "Only show the crosshair in my games", "For all crosshairs. It hides on your desktop and in other apps.", |ui| *changed |= toggle(ui, &mut self.cfg.hide_outside_games));
         });
@@ -1345,23 +1357,23 @@ impl App {
 
             caption(ui, "Backup");
             card(ui, |ui| {
-                row(ui, "Save a backup", "All your crosshairs in one file", |ui| {
+                row(ui, "Save a backup", "All your crosshairs and loadouts in one file", |ui| {
                     if ui.button("Save...").clicked() {
                         if let Some(path) = rfd::FileDialog::new().set_file_name(format!("{APP_NAME} backup.toml")).add_filter("Pinpoint backup", &["toml"]).save_file() {
-                            match std::fs::write(&path, config::backup_text(&self.cfg.profiles)) {
+                            match std::fs::write(&path, config::backup_text(&self.cfg.profiles, &self.cfg.loadouts)) {
                                 Ok(()) => self.toast(format!("Saved {} crosshairs", self.cfg.profiles.len())),
                                 Err(e) => self.toast(format!("Could not save the backup: {e}")),
                             }
                         }
                     }
                 });
-                row(ui, "Load a backup", "Adds the crosshairs from a backup file to your list", |ui| {
+                row(ui, "Load a backup", "Adds the crosshairs and loadouts from a backup file", |ui| {
                     if ui.button("Load...").clicked() {
                         if let Some(path) = rfd::FileDialog::new().add_filter("Pinpoint backup", &["toml"]).pick_file() {
                             match std::fs::read_to_string(&path).ok().and_then(|t| config::read_backup(&t)) {
-                                Some(v) => {
-                                    let count = v.len();
-                                    self.cfg.profiles.extend(v);
+                                Some(set) => {
+                                    let count = set.profiles.len();
+                                    self.cfg.adopt(set, false);
                                     *changed = true;
                                     self.toast(format!("Added {count} crosshairs"));
                                 }
@@ -1405,6 +1417,7 @@ impl App {
             caption(ui, "Safety and privacy");
             card(ui, |ui| {
                 row(ui, "Only draws a window", "No injection, no game hooks, no memory reading, no screen capture, no keyboard or mouse hooks.", |_| {});
+                row(ui, "Your keys stay yours", "For loadouts and see-through, Pinpoint only checks whether the buttons you recorded are down. It never sees or stores what you type.", |_| {});
                 row(ui, "No data leaves your PC", "Pinpoint only goes online to look for updates on GitHub, and to download one when you press Update.", |_| {});
                 row(ui, "Borderless or windowed games", "An overlay can't draw over exclusive fullscreen.", |_| {});
                 row(ui, "Check the rules of your game", "Some games or tournaments don't allow crosshair overlays.", |_| {});
@@ -1412,6 +1425,7 @@ impl App {
 
             caption(ui, "About");
             let mut show_welcome = false;
+            let mut show_news = false;
             let mut quit = false;
             card(ui, |ui| {
                 row(ui, "Settings folder", "Where your crosshairs are stored", |ui| {
@@ -1429,12 +1443,16 @@ impl App {
                         show_welcome = true;
                     }
                 });
+                row(ui, "What's new", "The newest features", |ui| show_news = ui.button("Show").clicked());
                 row(ui, &format!("Quit {APP_NAME}"), "Stops the crosshair and closes everything. Start it again with your shortcut or the exe.", |ui| {
                     if ui.button(RichText::new("Quit").color(DANGER)).clicked() {
                         quit = true;
                     }
                 });
             });
+            if show_news {
+                self.modal = Modal::News;
+            }
             if show_welcome {
                 self.modal = Modal::Welcome;
             }
@@ -1485,7 +1503,7 @@ impl App {
             ui.separator();
             ui.add_space(6.0);
             ui.label(RichText::new("Got a code?").font(bold(15.0)).color(TEXT));
-            ui.label(RichText::new("Paste a Pinpoint share code or a Valorant crosshair code.").size(12.5).color(MUTED));
+            ui.label(RichText::new("Paste a Pinpoint code (crosshair or loadout) or a Valorant crosshair code.").size(12.5).color(MUTED));
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 let resp = ui.add(egui::TextEdit::singleline(&mut self.code_text).hint_text("XH1:...  or  0;P;c;5;...").desired_width(500.0));
@@ -1584,7 +1602,7 @@ impl App {
             self.apply_shortcut_choices(changed);
         }
         if done || dismissed {
-            self.modal = Modal::None;
+            self.modal = if self.cfg.news_seen < config::NEWS { Modal::News } else { Modal::None };
             if !self.cfg.welcome_done {
                 self.cfg.welcome_done = true;
                 *changed = true;
@@ -2028,6 +2046,7 @@ fn gallery_tile(ui: &mut Ui, name: &str, thumb: Option<(egui::TextureId, egui::V
 enum Nav {
     Explorer,
     Editor,
+    Loadouts,
     Settings,
 }
 
@@ -2052,6 +2071,13 @@ fn nav_row(ui: &mut Ui, text: &str, icon: Nav, selected: bool) -> egui::Response
         Nav::Editor => {
             let v = [(-7.0, 7.0), (-5.5, 2.5), (4.5, -7.5), (7.5, -4.5), (-2.5, 5.5), (-7.0, 7.0)];
             painter.add(egui::Shape::line(v.iter().map(|(x, y)| c + vec2(*x, *y)).collect::<Vec<_>>(), s));
+        }
+        Nav::Loadouts => {
+            // Three keys, one of them pressed.
+            for (x, full) in [(-6.5, true), (0.0, false), (6.5, false)] {
+                let key = Rect::from_center_size(c + vec2(x, 0.0), vec2(5.0, 12.0));
+                painter.rect(key, 1.5, if full { col } else { Color32::TRANSPARENT }, Stroke::new(1.5_f32, col));
+            }
         }
         Nav::Settings => {
             // Small gear made of a ring and spokes.
@@ -2329,7 +2355,7 @@ impl eframe::App for App {
         if self.dirty_since.is_some() {
             self.commit();
         }
-        if self.listening.is_some() {
+        if self.listening.is_some() || self.rec.is_some() {
             sys::notify(sys::MSG_RESUME_KEYS);
         }
     }
@@ -2348,7 +2374,7 @@ impl App {
 
         // Undo/redo first, so the change detection below sees the result.
         let typing = ctx.memory(|m| m.focused().is_some());
-        if !typing && self.listening.is_none() {
+        if !typing && self.listening.is_none() && self.rec.is_none() {
             let (undo, redo) = ctx.input_mut(|i| {
                 let z = i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::Z));
                 let y = i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::Y))
@@ -2389,6 +2415,7 @@ impl App {
                 self.banners(ui);
                 match self.page {
                     Page::Explorer => self.explorer_page(ui, &mut changed),
+                    Page::Loadouts => self.loadouts_page(ui, &mut changed),
                     Page::Settings => self.settings_page(ui, &mut changed),
                     _ => self.crosshair_page(ui, &mut changed),
                 }
@@ -2399,8 +2426,10 @@ impl App {
             Modal::Gallery => self.gallery(ctx, &mut changed),
             Modal::Welcome => self.welcome(ctx, &mut changed),
             Modal::Shortcuts => self.shortcuts_modal(ctx, &mut changed),
+            Modal::News => self.news(ctx, &mut changed),
             Modal::None => {}
         }
+        self.recorder(ctx, &mut changed);
 
         if let Some((text, at)) = &self.toast {
             if at.elapsed() < Duration::from_millis(2600) {

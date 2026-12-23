@@ -65,6 +65,9 @@ sleep 2; n=$(colored); shot 3-fullscreen
 check "it stays above a fullscreen program ($n)" "[ $n -gt 10 ]"
 sed -i '0,/^games = .*/s//games = ["xterm"]/; s/^hide_outside_games = .*/hide_outside_games = true/' "$cfg"
 "$app" --quit; sleep 0.5; "$app" --background & sleep 1.5; pid=$(pgrep -f -- '--background' | head -1)
+ticks() { awk '{print $14 + $15}' "/proc/$pid/stat"; }
+a=$(ticks); sleep 5; b=$(ticks)
+check "no CPU while idle ($((b - a)) ticks in 5 s)" "[ $((b - a)) -le 1 ]"
 n=$(colored); check "only in my games: shown in the game" "[ $n -gt 10 ]"
 kill $game; sleep 1; n=$(colored)
 check "only in my games: hidden outside it" "[ $n = 0 ]"
@@ -72,7 +75,42 @@ xmessage -center -geometry +10+10 hello & other=$!
 sleep 1
 check "only in my games: hidden in another program" "xwininfo -id \$(xdotool search --name 'Pinpoint overlay' | head -1) | grep -q IsUnMapped"
 kill $other
-sed -i 's/^hide_outside_games = .*/hide_outside_games = false/' "$cfg"
+sed -i 's/^hide_outside_games = .*/hide_outside_games = false/; s/^games = \["xterm"\]/games = []/; s/^welcome_done = .*/welcome_done = true/; s/^shortcuts_asked = .*/shortcuts_asked = true/' "$cfg"
+"$app" --quit; sleep 0.5
+
+# A loadout with two buttons, and a crosshair that disappears while aiming.
+sed -i 's/^active = .*/active = 0/; 0,/^fade = .*/s//fade = true/; 0,/^fade_to = .*/s//fade_to = 0.0/; /^loadouts = /d' "$cfg"
+cat >> "$cfg" <<TOML
+
+[[loadouts]]
+name = "Fortnite"
+everywhere = true
+games = ["FortniteClient-Win64-Shipping.exe"]
+[[loadouts.slots]]
+crosshair = 1
+key = { ctrl = false, alt = false, shift = false, key = "1" }
+[[loadouts.slots]]
+crosshair = 2
+key = { ctrl = false, alt = false, shift = false, key = "2" }
+[[loadouts.slots]]
+crosshair = 5
+key = { ctrl = false, alt = false, shift = false, key = "Mouse4" }
+TOML
+buttons() {
+  xdotool mousemove 5 700
+  a=$(colored); xdotool key 2; sleep 0.3; b=$(colored)
+  check "$1: 2 shows another crosshair ($a, $b pixels)" "[ $a -gt 10 ] && [ $b -gt 3 ] && [ $a != $b ]"
+  xdotool click 8; sleep 0.3; n=$(colored)
+  check "$1: so does a side button of the mouse ($n)" "[ $n -gt 10 ] && [ $n != $b ]"
+  xdotool keydown shift key 1 keyup shift; sleep 0.3; n=$(colored)
+  check "$1: 1 goes back, also with Shift down ($n)" "[ $n = $a ]"
+  xdotool mousedown 3; sleep 0.3; n=$(colored); xdotool mouseup 3
+  check "$1: the right mouse button hides it ($n)" "[ $n = 0 ]"
+  sleep 0.3; n=$(colored); xdotool key Escape
+  check "$1: and letting go shows it ($n)" "[ $n = $a ]"
+}
+"$app" --background & sleep 1.5
+buttons "without a compositor"
 "$app" --quit; sleep 0.5
 
 picom --backend xrender >/dev/null 2>&1 &
@@ -81,9 +119,9 @@ sleep 1
 sleep 2; n=$(colored); shot 4-compositor
 check "with a compositor ($n)" "[ $n -gt 10 ]"
 check "the tray icon is there" "dbus-send --session --print-reply --dest=org.freedesktop.DBus / org.freedesktop.DBus.ListNames | grep -q StatusNotifierItem"
-ticks() { awk '{print $14 + $15}' "/proc/$pid/stat"; }
 a=$(ticks); sleep 5; b=$(ticks)
-check "no CPU while idle ($((b - a)) ticks in 5 s)" "[ $((b - a)) -le 1 ]"
+check "hardly any CPU while looking at buttons ($((b - a)) ticks in 5 s)" "[ $((b - a)) -le 10 ]"
+buttons "with a compositor"
 echo "      memory: $(awk '/VmRSS|RssAnon/ {printf "%s %s kB  ", $1, $2}' "/proc/$pid/status")"
 
 "$app" --settings --modal none --page explorer & ui=$!
@@ -94,7 +132,13 @@ kill $ui; sleep 0.5
 "$app" --settings --modal none --page editor & ui=$!
 sleep 4; shot 6-editor; kill $ui; sleep 0.5
 "$app" --settings --modal none --page settings & ui=$!
-sleep 4; shot 7-settings; kill $ui
+sleep 4; shot 7-settings; kill $ui; sleep 0.5
+"$app" --settings --modal none --page loadouts & ui=$!
+sleep 4; shot 11-loadouts; kill $ui; sleep 0.5
+"$app" --settings --modal none --tab color & ui=$!
+sleep 4; shot 12-color; kill $ui; sleep 0.5
+"$app" --settings & ui=$!
+sleep 4; shot 13-news; kill $ui; sleep 0.5
 "$app" --quit; sleep 0.5
 check "everything is closed" "! pgrep -x pinpoint >/dev/null"
 

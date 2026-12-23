@@ -15,11 +15,11 @@ use objc2_app_kit::{
 };
 use objc2_core_foundation::CFData;
 use objc2_core_graphics::{CGBitmapInfo, CGColorRenderingIntent, CGColorSpace, CGDataProvider, CGImage, CGImageAlphaInfo};
-use objc2_foundation::{NSNotification, NSNotificationCenter, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString};
+use objc2_foundation::{NSNotification, NSNotificationCenter, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, NSTimer};
 
 use xh::config::Hotkey;
 use xh::state::State;
-use xh::{mac, render, sys};
+use xh::{live, mac, render, sys};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Action {
@@ -40,6 +40,8 @@ struct App {
     menu: Retained<NSMenu>,
     delegate: Retained<Delegate>,
     keys: Vec<(*mut c_void, Action)>,
+    /// Looks at the recorded buttons. Only there while there are any.
+    timer: Option<Retained<NSTimer>>,
 }
 
 thread_local! {
@@ -121,6 +123,59 @@ fn key_code(name: &str) -> Option<u32> {
     })
 }
 
+#[link(name = "CoreGraphics", kind = "framework")]
+extern "C" {
+    fn CGEventSourceKeyState(source: i32, key: u16) -> bool;
+    fn CGEventSourceButtonState(source: i32, button: u32) -> bool;
+    fn CGEventSourceFlagsState(source: i32) -> u64;
+}
+
+/// Every key that counts as this one (`config::button_names`).
+fn key_codes(name: &str) -> Vec<u32> {
+    const KEYPAD: [u32; 10] = [0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5B, 0x5C];
+    match name {
+        "Space" => vec![0x31],
+        "Tab" => vec![0x30],
+        "Enter" => vec![0x24, 0x4C],
+        "Backspace" => vec![0x33],
+        "," => vec![0x2B],
+        "." => vec![0x2F],
+        "/" => vec![0x2C],
+        ";" => vec![0x29],
+        "'" => vec![0x27],
+        "[" => vec![0x21],
+        "]" => vec![0x1E],
+        "\\" => vec![0x2A],
+        "`" => vec![0x32],
+        "-" => vec![0x1B],
+        "=" => vec![0x18],
+        n => {
+            let pad = n.parse::<usize>().ok().and_then(|d| KEYPAD.get(d)).copied();
+            key_code(n).into_iter().chain(pad).collect()
+        }
+    }
+}
+
+/// Is this key or mouse button down right now? Asks the system about this one
+/// button. No event is watched, so the game gets every press as usual.
+fn button_down(name: &str) -> bool {
+    // The state of everything in this login session.
+    const SESSION: i32 = 0;
+    let mouse = |b| unsafe { CGEventSourceButtonState(SESSION, b) };
+    let flag = |f| unsafe { CGEventSourceFlagsState(SESSION) } & f != 0;
+    match name {
+        "Mouse1" => mouse(0),
+        "Mouse2" => mouse(1),
+        "Mouse3" => mouse(2),
+        "Mouse4" => mouse(3),
+        "Mouse5" => mouse(4),
+        "Shift" => flag(0x2_0000),
+        "Ctrl" => flag(0x4_0000),
+        "Alt" => flag(0x8_0000),
+        n => key_codes(n).into_iter().any(|k| unsafe { CGEventSourceKeyState(SESSION, k as u16) }),
+    }
+}
+
 extern "C" fn on_hotkey(_: *mut c_void, event: *mut c_void, _: *mut c_void) -> i32 {
     let mut id = carbon::HotKeyId::default();
     let size = std::mem::size_of_val(&id);
@@ -175,7 +230,21 @@ impl App {
         sys::monitors()[0].h() as f64
     }
 
+    /// The timer only runs while there is a button to look at.
+    fn sync_timer(&mut self) {
+        let want = self.state.wants_buttons();
+        if !want {
+            if let Some(t) = self.timer.take() {
+                t.invalidate();
+            }
+        } else if self.timer.is_none() {
+            let every = live::INTERVAL as f64 / 1000.0;
+            self.timer = Some(unsafe { NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(every, &self.delegate, sel!(look:), None, true) });
+        }
+    }
+
     fn refresh(&mut self) {
+        self.sync_timer();
         if !self.state.visible() {
             self.panel.orderOut(None);
             return;
@@ -184,7 +253,9 @@ impl App {
         let (cx, cy) = self.state.center(&mons);
         let scale = self.scale_at(cx as f64, Self::main_height() - cy as f64);
         // One crosshair pixel is one point, drawn as sharp as the screen can.
-        let f = render::render_scaled(self.state.profile(), self.state.moving, scale as f32);
+        let mut look = self.state.profile().clone();
+        look.opacity *= self.state.strength();
+        let f = render::render_scaled(&look, self.state.moving, scale as f32);
         let (w, h) = (f.w as f64 / scale, f.h as f64 / scale);
         let Some(image) = picture(f.w, f.h, &f.rgba) else { return };
         let corner = NSPoint::new(cx as f64 - w / 2.0, Self::main_height() - cy as f64 - h / 2.0);
@@ -259,8 +330,16 @@ impl App {
             sys::MSG_NEXT => self.act(Action::Next),
             sys::MSG_DRAG => self.act(Action::Move),
             sys::MSG_SETTINGS => self.act(Action::Open),
-            sys::MSG_PAUSE_KEYS => self.release_keys(),
-            sys::MSG_RESUME_KEYS => self.take_keys(),
+            sys::MSG_PAUSE_KEYS => {
+                self.state.pause(true);
+                self.release_keys();
+                self.sync_timer();
+            }
+            sys::MSG_RESUME_KEYS => {
+                self.state.pause(false);
+                self.take_keys();
+                self.refresh();
+            }
             _ => {
                 if let Some(i) = m.strip_prefix(sys::MSG_PICK).and_then(|i| i.parse().ok()) {
                     self.state.pick(i);
@@ -333,6 +412,15 @@ define_class!(
                     if !a.state.moving {
                         a.refresh();
                     }
+                }
+            });
+        }
+
+        #[unsafe(method(look:))]
+        fn look(&self, _: &NSTimer) {
+            with_app(|a| {
+                if a.state.look_at_buttons(&button_down) {
+                    a.refresh();
                 }
             });
         }
@@ -441,7 +529,7 @@ pub fn run() {
         NSNotificationCenter::defaultCenter().addObserver_selector_name_object(&delegate, sel!(screensChanged:), Some(NSApplicationDidChangeScreenParametersNotification), None);
     }
 
-    let all = App { mtm, state: State::load(), panel: make_panel(mtm), item, menu, delegate, keys: Vec::new() };
+    let all = App { mtm, state: State::load(), panel: make_panel(mtm), item, menu, delegate, keys: Vec::new(), timer: None };
     APP.with(|a| drop(a.set(RefCell::new(all))));
     sys::on_message(on_main);
     let open = with_app(|a| {
@@ -468,5 +556,8 @@ mod tests {
             assert!(key_code(&k).is_some(), "{k}");
         }
         assert_eq!((key_code("F1"), key_code("F12"), key_code("Z"), key_code("F13"), key_code("F0")), (Some(0x7A), Some(0x6F), Some(6), None, None));
+        for k in xh::config::button_names() {
+            assert!(k.starts_with("Mouse") || ["Shift", "Ctrl", "Alt"].contains(&k.as_str()) || !key_codes(&k).is_empty(), "{k}");
+        }
     }
 }

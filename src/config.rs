@@ -6,6 +6,10 @@ use tiny_skia::Transform;
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 #[serde(default)]
 pub struct Profile {
+    /// Stays the same for as long as the crosshair is in the list, so a
+    /// loadout can point at it. 0 = none given yet.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub id: u32,
     pub name: String,
 
     pub cross: bool,
@@ -74,6 +78,14 @@ pub struct Profile {
     pub glow_own_color: bool,
     pub glow_color: [u8; 4],
 
+    /// Become see-through while a button is held.
+    pub fade: bool,
+    /// How much of it is left then, 0 to 1.
+    pub fade_to: f32,
+    pub fade_key: Hotkey,
+    /// Press once to fade and again to come back, instead of holding.
+    pub fade_switch: bool,
+
     /// Draw `layers` (made in the editor) instead of the parts above.
     pub custom: bool,
     #[serde(with = "art::compact", skip_serializing_if = "Vec::is_empty")]
@@ -92,6 +104,7 @@ pub struct Profile {
 impl Default for Profile {
     fn default() -> Self {
         Self {
+            id: 0,
             name: "New profile".into(),
             cross: true,
             cross_len: 6,
@@ -138,6 +151,10 @@ impl Default for Profile {
             glow_strength: 1.5,
             glow_own_color: false,
             glow_color: [0, 229, 255, 255],
+            fade: false,
+            fade_to: 0.3,
+            fade_key: Hotkey::just("Mouse2"),
+            fade_switch: false,
             custom: false,
             layers: Vec::new(),
             monitor: 0,
@@ -149,6 +166,12 @@ impl Default for Profile {
 }
 
 impl Profile {
+    /// Does it look the same? The name counts, the games do not.
+    fn same(&self, other: &Profile) -> bool {
+        let bare = |p: &Profile| Profile { id: 0, games: Vec::new(), ..p.clone() };
+        bare(self) == bare(other)
+    }
+
     pub fn sanitize(&mut self) {
         self.cross_len = self.cross_len.min(200);
         self.cross_thick = self.cross_thick.clamp(1, 40);
@@ -177,6 +200,8 @@ impl Profile {
         let safe = |v: f32, lo: f32, hi: f32| if v.is_finite() { v.clamp(lo, hi) } else { lo };
         self.glow_size = safe(self.glow_size, 0.5, 40.0);
         self.glow_strength = safe(self.glow_strength, 0.1, 5.0);
+        self.fade_to = safe(self.fade_to, 0.0, 1.0);
+        self.fade_key.check();
         art::sanitize(&mut self.layers);
         self.games.retain(|g| !g.trim().is_empty());
     }
@@ -382,6 +407,37 @@ impl Hotkey {
     fn ca(key: &str) -> Self {
         Self { ctrl: true, alt: true, shift: false, key: key.into() }
     }
+
+    /// One key or mouse button on its own.
+    pub fn just(key: &str) -> Self {
+        Self { ctrl: false, alt: false, shift: false, key: key.into() }
+    }
+
+    /// Nothing recorded yet.
+    pub fn none() -> Self {
+        Self::just("")
+    }
+
+    pub fn is_set(&self) -> bool {
+        !self.key.is_empty()
+    }
+
+    pub fn modifiers(&self) -> u32 {
+        self.ctrl as u32 + self.alt as u32 + self.shift as u32
+    }
+
+    /// Is it pressed? Other keys may be down too: aiming while running with
+    /// Shift is still aiming.
+    pub fn held(&self, down: &dyn Fn(&str) -> bool) -> bool {
+        self.is_set() && (!self.ctrl || down("Ctrl")) && (!self.alt || down("Alt")) && (!self.shift || down("Shift")) && down(&self.key)
+    }
+
+    /// Forgets a key that does not exist, for example from someone's code.
+    fn check(&mut self) {
+        if !button_names().contains(&self.key) {
+            *self = Self::none();
+        }
+    }
 }
 
 impl Default for Hotkey {
@@ -408,6 +464,53 @@ impl Default for Hotkeys {
     }
 }
 
+/// One button of a loadout and the crosshair it shows.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+#[serde(default)]
+pub struct Slot {
+    /// `Profile::id`, or 0 when there is none (any more).
+    pub crosshair: u32,
+    pub key: Hotkey,
+}
+
+impl Default for Slot {
+    fn default() -> Self {
+        Self { crosshair: 0, key: Hotkey::none() }
+    }
+}
+
+/// A set of buttons that each show their own crosshair, usually for one game.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug, Default)]
+#[serde(default)]
+pub struct Loadout {
+    pub name: String,
+    /// Use it in every program. At most one loadout has this.
+    pub everywhere: bool,
+    /// Programs that turn this loadout on by themselves.
+    pub games: Vec<String>,
+    pub slots: Vec<Slot>,
+}
+
+pub const MAX_LOADOUTS: usize = 50;
+pub const MAX_SLOTS: usize = 40;
+
+impl Loadout {
+    fn sanitize(&mut self) {
+        self.name = self.name.chars().take(60).collect();
+        if self.name.trim().is_empty() {
+            self.name = "Loadout".into();
+        }
+        self.games.retain(|g| !g.trim().is_empty());
+        self.slots.truncate(MAX_SLOTS);
+        for s in &mut self.slots {
+            s.key.check();
+        }
+    }
+}
+
+/// Raise this when there is something new to show in the "What's new" screen.
+pub const NEWS: u32 = 1;
+
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 #[serde(default)]
 pub struct Config {
@@ -429,6 +532,8 @@ pub struct Config {
     pub welcome_done: bool,
     /// The user has answered the "add shortcuts?" question once.
     pub shortcuts_asked: bool,
+    /// The last "What's new" screen that was shown, see `NEWS`.
+    pub news_seen: u32,
     /// Background colors offered under the preview. The user can add,
     /// change and remove them.
     pub preview_colors: Vec<[u8; 3]>,
@@ -438,6 +543,7 @@ pub struct Config {
     pub preview_split: bool,
     pub hotkeys: Hotkeys,
     pub profiles: Vec<Profile>,
+    pub loadouts: Vec<Loadout>,
 }
 
 impl Default for Config {
@@ -452,11 +558,13 @@ impl Default for Config {
             check_updates: true,
             welcome_done: false,
             shortcuts_asked: false,
+            news_seen: 0,
             preview_colors: default_preview_colors(),
             preview_color: 0,
             preview_split: false,
             hotkeys: Hotkeys::default(),
             profiles: default_profiles(),
+            loadouts: Vec::new(),
         }
     }
 }
@@ -529,6 +637,63 @@ impl Config {
             p.sanitize();
         }
         self.active = self.active.min(self.profiles.len() - 1);
+        self.give_ids();
+        self.loadouts.truncate(MAX_LOADOUTS);
+        let mut taken = false;
+        for l in &mut self.loadouts {
+            l.sanitize();
+            for s in &mut l.slots {
+                if !self.profiles.iter().any(|p| p.id == s.crosshair) {
+                    s.crosshair = 0;
+                }
+            }
+            l.everywhere &= !taken;
+            taken |= l.everywhere;
+        }
+    }
+
+    /// Every crosshair gets its own number. A copy gets a new one.
+    pub fn give_ids(&mut self) {
+        let mut next = self.profiles.iter().map(|p| p.id).max().unwrap_or(0);
+        let mut seen = std::collections::HashSet::from([0]);
+        for p in &mut self.profiles {
+            if !seen.insert(p.id) {
+                next = next.wrapping_add(1);
+                while !seen.insert(next) {
+                    next = next.wrapping_add(1);
+                }
+                p.id = next;
+            }
+        }
+    }
+
+    /// Adds crosshairs and loadouts from somewhere else. With `reuse`, a
+    /// crosshair that is already in the list is not added again.
+    pub fn adopt(&mut self, set: Shared, reuse: bool) {
+        self.give_ids();
+        let mut new_id = std::collections::HashMap::new();
+        for mut p in set.profiles {
+            let old = p.id;
+            let known = self.profiles.iter().find(|q| reuse && q.same(&p)).map(|q| q.id);
+            let id = known.unwrap_or_else(|| {
+                p.id = 0;
+                self.profiles.push(p);
+                self.give_ids();
+                self.profiles[self.profiles.len() - 1].id
+            });
+            if old != 0 {
+                new_id.entry(old).or_insert(id);
+            }
+        }
+        for mut l in set.loadouts {
+            for s in &mut l.slots {
+                s.crosshair = new_id.get(&s.crosshair).copied().unwrap_or(0);
+            }
+            // Works right away, unless another loadout is already on.
+            l.everywhere = !self.loadouts.iter().any(|l| l.everywhere);
+            self.loadouts.push(l);
+        }
+        self.sanitize();
     }
 
     pub fn save(&self) -> std::io::Result<()> {
@@ -546,19 +711,30 @@ impl Config {
     /// Index of the first profile that lists this executable. The same game is
     /// `cs2` on Linux and `cs2.exe` on Windows, so `.exe` does not count.
     pub fn game_profile(&self, exe: &str) -> Option<usize> {
-        fn bare(n: &str) -> String {
-            let n = n.trim().to_ascii_lowercase();
-            n.strip_suffix(".exe").unwrap_or(&n).to_string()
-        }
-        let exe = bare(exe);
-        self.profiles
-            .iter()
-            .position(|p| p.games.iter().any(|g| bare(g) == exe))
+        self.profiles.iter().position(|p| lists(&p.games, exe))
+    }
+
+    /// The same for loadouts.
+    pub fn game_loadout(&self, exe: &str) -> Option<usize> {
+        self.loadouts.iter().position(|l| lists(&l.games, exe))
     }
 
     pub fn has_games(&self) -> bool {
-        self.profiles.iter().any(|p| !p.games.is_empty())
+        self.profiles.iter().any(|p| !p.games.is_empty()) || self.loadouts.iter().any(|l| !l.games.is_empty())
     }
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
+fn lists(games: &[String], exe: &str) -> bool {
+    fn bare(n: &str) -> String {
+        let n = n.trim().to_ascii_lowercase();
+        n.strip_suffix(".exe").unwrap_or(&n).to_string()
+    }
+    let exe = bare(exe);
+    games.iter().any(|g| bare(g) == exe)
 }
 
 pub fn key_names() -> Vec<String> {
@@ -566,6 +742,16 @@ pub fn key_names() -> Vec<String> {
     v.extend((b'A'..=b'Z').map(|c| (c as char).to_string()));
     v.extend((b'0'..=b'9').map(|c| (c as char).to_string()));
     v.extend(["Insert", "Delete", "Home", "End", "PageUp", "PageDown", "Left", "Up", "Right", "Down"].map(String::from));
+    v
+}
+
+/// Everything that can be recorded for a loadout or the see-through button.
+/// These are only looked at, so unlike a global shortcut they may be plain
+/// keys and mouse buttons.
+pub fn button_names() -> Vec<String> {
+    let mut v = key_names();
+    v.extend(["Mouse1", "Mouse2", "Mouse3", "Mouse4", "Mouse5", "Shift", "Ctrl", "Alt", "Space", "Tab", "Enter", "Backspace"].map(String::from));
+    v.extend(",./;'[]\\`-=".chars().map(String::from));
     v
 }
 
@@ -619,21 +805,72 @@ pub fn import_any(code: &str) -> Option<Profile> {
     Some(p)
 }
 
+/// Crosshairs and the loadouts that use them.
+#[derive(Default)]
+pub struct Shared {
+    pub profiles: Vec<Profile>,
+    pub loadouts: Vec<Loadout>,
+}
+
+const LOADOUT_PREFIX: &str = "XL1:";
+
+/// What is inside a loadout code.
+#[derive(Serialize, Deserialize, Default)]
+#[serde(default)]
+struct LoadoutCode {
+    loadout: Loadout,
+    /// Only what differs from a standard crosshair, to keep the code short.
+    crosshairs: Vec<toml::Table>,
+}
+
+/// One code with the buttons, the games and every crosshair of a loadout.
+pub fn export_loadout(l: &Loadout, profiles: &[Profile]) -> String {
+    use base64::Engine;
+    let plain = toml::Table::try_from(Profile::default()).unwrap_or_default();
+    let crosshairs = profiles
+        .iter()
+        .filter(|p| p.id != 0 && l.slots.iter().any(|s| s.crosshair == p.id))
+        .filter_map(|p| {
+            // The place of a picture on this computer is nobody's business.
+            let p = Profile { games: Vec::new(), image_path: String::new(), ..p.clone() };
+            let mut t = toml::Table::try_from(p).ok()?;
+            t.retain(|k, v| plain.get(k) != Some(v));
+            Some(t)
+        })
+        .collect();
+    let text = toml::to_string(&LoadoutCode { loadout: l.clone(), crosshairs }).unwrap_or_default();
+    format!("{LOADOUT_PREFIX}{}", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(text))
+}
+
+pub fn import_loadout(code: &str) -> Option<Shared> {
+    use base64::Engine;
+    // Chat programs can break a long code into lines.
+    let code: String = code.split_whitespace().collect();
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(code.strip_prefix(LOADOUT_PREFIX)?).ok()?;
+    let c: LoadoutCode = toml::from_str(std::str::from_utf8(&bytes).ok()?).ok()?;
+    let mut loadout = c.loadout;
+    loadout.sanitize();
+    let mut profiles = c.crosshairs.into_iter().take(MAX_SLOTS).map(|t| t.try_into::<Profile>().ok()).collect::<Option<Vec<_>>>()?;
+    profiles.iter_mut().for_each(Profile::sanitize);
+    Some(Shared { profiles, loadouts: vec![loadout] })
+}
+
 /// All profiles in one file, for "Save a backup" / "Load a backup".
 #[derive(Serialize, Deserialize, Default)]
 #[serde(default)]
 struct Backup {
     app: String,
     profiles: Vec<Profile>,
+    loadouts: Vec<Loadout>,
 }
 
-pub fn backup_text(profiles: &[Profile]) -> String {
-    let b = Backup { app: format!("Pinpoint {}", env!("CARGO_PKG_VERSION")), profiles: profiles.to_vec() };
+pub fn backup_text(profiles: &[Profile], loadouts: &[Loadout]) -> String {
+    let b = Backup { app: format!("Pinpoint {}", env!("CARGO_PKG_VERSION")), profiles: profiles.to_vec(), loadouts: loadouts.to_vec() };
     toml::to_string_pretty(&b).unwrap_or_default()
 }
 
-/// Profiles from a backup file. Also accepts a whole config.toml.
-pub fn read_backup(text: &str) -> Option<Vec<Profile>> {
+/// What is in a backup file. Also accepts a whole config.toml.
+pub fn read_backup(text: &str) -> Option<Shared> {
     let b: Backup = toml::from_str(text).ok()?;
     let mut v = b.profiles;
     if v.is_empty() {
@@ -642,7 +879,9 @@ pub fn read_backup(text: &str) -> Option<Vec<Profile>> {
     for p in &mut v {
         p.sanitize();
     }
-    Some(v)
+    let mut loadouts = b.loadouts;
+    loadouts.iter_mut().for_each(Loadout::sanitize);
+    Some(Shared { profiles: v, loadouts })
 }
 
 #[cfg(test)]
@@ -662,9 +901,89 @@ mod tests {
     #[test]
     fn backup_round_trip() {
         let v = presets();
-        let back = read_backup(&backup_text(&v)).unwrap();
-        assert_eq!(back.len(), v.len());
-        assert_eq!(back[5], v[5]);
+        let back = read_backup(&backup_text(&v, &[])).unwrap();
+        assert_eq!(back.profiles.len(), v.len());
+        assert_eq!(back.profiles[5], v[5]);
+    }
+
+    fn with_loadout() -> Config {
+        let mut c = Config::default();
+        c.profiles[1].games.push("secret.exe".into());
+        c.profiles[1].image_path = "C:/Users/me/x.png".into();
+        c.profiles[4].fade = true;
+        c.sanitize();
+        let slots = vec![Slot { crosshair: c.profiles[4].id, key: Hotkey::just("1") }, Slot { crosshair: c.profiles[1].id, key: Hotkey::just("Mouse4") }];
+        c.loadouts.push(Loadout { name: "Fortnite".into(), everywhere: true, games: vec!["fn.exe".into()], slots });
+        c
+    }
+
+    /// The names of the crosshairs behind the buttons of a loadout.
+    fn names(c: &Config, l: usize) -> Vec<&str> {
+        c.loadouts[l].slots.iter().map(|s| c.profiles.iter().find(|p| p.id == s.crosshair).map(|p| p.name.as_str()).unwrap_or("-")).collect()
+    }
+
+    #[test]
+    fn a_loadout_travels_with_its_crosshairs() {
+        let c = with_loadout();
+        let code = export_loadout(&c.loadouts[0], &c.profiles);
+        assert!(code.len() < 1200, "short enough for a chat message: {}", code.len());
+        let set = import_loadout(&format!(" {}\n{} ", &code[..50], &code[50..])).unwrap();
+        assert!(set.profiles.iter().all(|p| p.games.is_empty() && p.image_path.is_empty()), "nothing private inside");
+
+        // To someone with other crosshairs under the same numbers.
+        let mut other = Config { profiles: presets()[8..12].to_vec(), ..Config::default() };
+        other.sanitize();
+        other.adopt(import_loadout(&code).unwrap(), true);
+        assert_eq!((other.profiles.len(), names(&other, 0)), (6, vec!["Brackets", "Dot"]));
+        assert!(other.loadouts[0].everywhere && other.profiles[4..].iter().any(|p| p.fade));
+        assert_eq!(other.loadouts[0].slots[1].key, Hotkey::just("Mouse4"));
+
+        // A second time: the same crosshairs are used again.
+        other.adopt(import_loadout(&code).unwrap(), true);
+        assert_eq!((other.profiles.len(), names(&other, 1)), (6, vec!["Brackets", "Dot"]));
+        assert!(!other.loadouts[1].everywhere, "only one can be on everywhere");
+    }
+
+    #[test]
+    fn a_backup_keeps_the_loadouts() {
+        let mut c = with_loadout();
+        c.adopt(read_backup(&backup_text(&c.profiles, &c.loadouts)).unwrap(), false);
+        assert_eq!((c.profiles.len(), c.loadouts.len()), (10, 2));
+        assert_eq!(names(&c, 1), ["Brackets", "Dot"]);
+        assert_ne!(c.loadouts[0].slots[0].crosshair, c.loadouts[1].slots[0].crosshair);
+    }
+
+    #[test]
+    fn a_loadout_follows_its_crosshairs() {
+        let mut c = with_loadout();
+        c.profiles.swap(1, 4);
+        let copy = c.profiles[1].clone();
+        c.profiles.insert(0, copy);
+        c.profiles[0].name = "Other".into();
+        c.sanitize();
+        // The copy that comes first keeps the number, so a copy has to go in
+        // behind the original or without a number.
+        assert_eq!(names(&c, 0), ["Other", "Dot"]);
+        c.profiles.retain(|p| p.name != "Dot");
+        c.sanitize();
+        assert_eq!(names(&c, 0), ["Other", "-"]);
+    }
+
+    #[test]
+    fn strange_loadout_codes() {
+        assert!(import_loadout("XL1:!!!").is_none() && import_loadout("XH1:abc").is_none());
+        let mut c = with_loadout();
+        c.loadouts[0].slots[0].key = Hotkey::just("Nonsense");
+        let set = import_loadout(&export_loadout(&c.loadouts[0], &c.profiles)).unwrap();
+        assert!(!set.loadouts[0].slots[0].key.is_set());
+    }
+
+    #[test]
+    fn saved_settings_come_back_the_same() {
+        let c = with_loadout();
+        let mut back: Config = toml::from_str(&toml::to_string_pretty(&c).unwrap()).unwrap();
+        back.sanitize();
+        assert_eq!(back, c);
     }
 
     #[test]

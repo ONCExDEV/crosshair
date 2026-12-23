@@ -21,6 +21,14 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: cargo test --locked
       - run: cargo build --release --locked
+      - name: Run it and press buttons
+        shell: pwsh
+        run: ./ci/test-windows.ps1 target/release/pinpoint.exe pictures
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: pictures-windows
+          path: pictures
       - name: Prepare files
         shell: pwsh
         run: |

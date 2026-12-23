@@ -2,6 +2,7 @@
 //! Windows one has its own copy of this in `daemon.rs`.
 
 use crate::config::{Config, Profile};
+use crate::live::Live;
 use crate::sys::MonitorInfo;
 
 pub struct State {
@@ -12,6 +13,10 @@ pub struct State {
     pub game: Option<usize>,
     /// Profile picked by hotkey/tray; cleared on the next foreground change.
     pub manual: Option<usize>,
+    /// See-through and loadout buttons.
+    pub live: Live,
+    /// The settings window is recording a button.
+    pub paused: bool,
 }
 
 impl State {
@@ -19,12 +24,12 @@ impl State {
         if !crate::config::path().exists() {
             let _ = Config::default().save();
         }
-        Self { cfg: Config::load(), moving: false, game: None, manual: None }
+        Self { cfg: Config::load(), moving: false, game: None, manual: None, live: Live::default(), paused: false }
     }
 
     pub fn displayed(&self) -> usize {
         let auto = if self.cfg.auto_switch { self.game } else { None };
-        self.manual.or(auto).unwrap_or(self.cfg.active).min(self.cfg.profiles.len() - 1)
+        self.manual.or(self.live.crosshair(&self.cfg)).or(auto).unwrap_or(self.cfg.active).min(self.cfg.profiles.len() - 1)
     }
 
     pub fn profile(&self) -> &Profile {
@@ -32,12 +37,39 @@ impl State {
     }
 
     pub fn visible(&self) -> bool {
-        self.moving || (self.cfg.enabled && (!self.cfg.hide_outside_games || self.game.is_some()))
+        self.moving || (self.cfg.enabled && (!self.cfg.hide_outside_games || self.game.is_some() || self.live.in_game()))
+    }
+
+    /// Is there a button to look at right now?
+    pub fn wants_buttons(&self) -> bool {
+        self.visible() && !self.moving && !self.paused && self.live.wants(&self.cfg, self.profile())
+    }
+
+    /// Looks at the recorded buttons. True when the picture has to change.
+    pub fn look_at_buttons(&mut self, down: &dyn Fn(&str) -> bool) -> bool {
+        let picked = self.live.look_at_slots(&self.cfg, down);
+        if picked {
+            self.manual = None;
+        }
+        let i = self.displayed();
+        self.live.look_at_fade(&self.cfg.profiles[i], down) || picked
+    }
+
+    /// How much of the crosshair is left while it is see-through.
+    pub fn strength(&self) -> f32 {
+        if self.moving { 1.0 } else { self.live.strength(self.profile()) }
+    }
+
+    pub fn pause(&mut self, on: bool) {
+        self.paused = on;
+        // The button that was just recorded may still be down.
+        self.live.start_over(&self.cfg);
     }
 
     pub fn reload(&mut self) {
         self.cfg = Config::load();
         self.manual = None;
+        self.live.start_over(&self.cfg);
     }
 
     /// Show or hide the crosshair and remember the choice for the next start.
@@ -68,7 +100,9 @@ impl State {
     }
 
     pub fn front_changed(&mut self, name: Option<String>) {
-        self.game = name.filter(|_| self.needs_front()).and_then(|n| self.cfg.game_profile(&n));
+        let name = name.filter(|_| self.needs_front());
+        self.game = name.as_ref().and_then(|n| self.cfg.game_profile(n));
+        self.live.set_front(&self.cfg, name.as_deref());
         self.manual = None;
     }
 
@@ -98,7 +132,29 @@ mod tests {
     use super::*;
 
     fn state() -> State {
-        State { cfg: Config::default(), moving: false, game: None, manual: None }
+        State { cfg: Config::default(), moving: false, game: None, manual: None, live: Live::default(), paused: false }
+    }
+
+    #[test]
+    fn a_loadout_goes_before_the_games_tab() {
+        use crate::config::{Hotkey, Loadout, Slot};
+        let mut s = state();
+        s.cfg.sanitize();
+        s.cfg.hide_outside_games = true;
+        let slots = [3, 4].map(|i| Slot { crosshair: s.cfg.profiles[i].id, key: Hotkey::just(["1", "2"][i - 3]) }).to_vec();
+        s.cfg.loadouts.push(Loadout { games: vec!["cs2".into()], slots, ..Loadout::default() });
+        s.front_changed(Some("firefox".into()));
+        assert!(!s.visible() && !s.wants_buttons());
+        s.front_changed(Some("cs2.exe".into()));
+        assert_eq!((s.displayed(), s.visible(), s.wants_buttons()), (3, true, true));
+        s.look_at_buttons(&|_| false);
+        assert!(s.look_at_buttons(&|k| k == "2"));
+        assert_eq!(s.displayed(), 4);
+        s.manual = Some(0);
+        assert_eq!(s.displayed(), 0, "picked by hand");
+        s.look_at_buttons(&|_| false);
+        s.look_at_buttons(&|k| k == "1");
+        assert_eq!(s.displayed(), 3);
     }
 
     #[test]

@@ -1,15 +1,13 @@
-## Pinpoint 2.2.0 🎯
+## Pinpoint 2.3.0 🎯
 
 **Download:** [Windows](https://github.com/ONCExDEV/crosshair/releases/latest/download/Pinpoint.exe) · [Linux](https://github.com/ONCExDEV/crosshair/releases/latest/download/Pinpoint-linux-x86_64.tar.gz) · [macOS](https://github.com/ONCExDEV/crosshair/releases/latest/download/Pinpoint-macos.zip)
 
 ### New
-- **Pinpoint for Linux and macOS.** The same Explorer, editor and crosshairs. How to start it: [Linux](https://github.com/ONCExDEV/crosshair#linux), [macOS](https://github.com/ONCExDEV/crosshair#macos).
-- **The Update button is back.** One click, and Pinpoint replaces itself with the new version and restarts. Coming from 2.0 or 2.1? Download this one by hand one last time.
+- **Loadouts.** Give every key or mouse button its own crosshair, for example one per weapon, and save a set per game such as Fortnite or Valorant. It turns on by itself when you play that game. Your game still gets every key press.
+- **Share a loadout** with one code. Your friend gets the buttons and all crosshairs.
+- **See-through while you aim.** Hold your right mouse button, or any other key, and the crosshair fades so you can see your target. You choose the button and how much stays visible.
 
-### Fixed
-- With Windows set to light mode, some buttons turned white and text was hard to read.
-
-`crosshair.exe` is gone. Still on version 1.x? Download Pinpoint by hand; your crosshairs are copied over.
+You have 2.2? Press **Update** in Pinpoint. Your crosshairs stay as they are.
 
 See the [changelog](https://github.com/ONCExDEV/crosshair/blob/main/CHANGELOG.md) for everything.
 

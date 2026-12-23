@@ -1,5 +1,17 @@
 # Changelog
 
+## 2.3.0
+
+### New
+- **Loadouts.** Give every key or mouse button its own crosshair, for example one per weapon. Make a set per game, such as Fortnite or Valorant, and it turns on by itself when that game is in front. Click a button in the list, press the new one, done. Your game still gets every press.
+- **Share a loadout** with one code (`XL1:...`). It carries the buttons, the games and all crosshairs.
+- **See-through while you press a button.** Hold the right mouse button, or any other key, and the crosshair fades so you can see your target. You choose the button, how much stays visible, and whether to hold it or press it once. In the Color tab and in the editor.
+- **What's new** shows once after an update, and is always under Settings, About.
+- Backups contain your loadouts too.
+
+### Changed
+- The Games tab of a crosshair keeps working. When a loadout and a crosshair have the same game, the loadout goes first.
+
 ## 2.2.0
 
 ### New

@@ -39,6 +39,13 @@ pub fn hotkey_note() -> Option<&'static str> {
     )
 }
 
+/// Something to know about the buttons of loadouts on this system.
+pub fn button_note() -> Option<&'static str> {
+    std::env::var_os("WAYLAND_DISPLAY").is_some().then_some(
+        "Your desktop uses Wayland. These buttons work in games that run through XWayland, which is most of them, including Proton and Wine games.",
+    )
+}
+
 // ------------------------------------------------------------------ X server
 
 pub fn monitors_of(c: &RustConnection, root: Window) -> Vec<MonitorInfo> {

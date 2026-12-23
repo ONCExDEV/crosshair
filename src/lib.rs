@@ -1,6 +1,7 @@
 pub mod art;
 pub mod config;
 pub mod library;
+pub mod live;
 #[cfg(target_os = "linux")]
 pub mod linux;
 #[cfg(target_os = "macos")]

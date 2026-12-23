@@ -26,6 +26,11 @@ pub fn hotkey_note() -> Option<&'static str> {
     None
 }
 
+/// Something to know about the buttons of loadouts on this system.
+pub fn button_note() -> Option<&'static str> {
+    None
+}
+
 // ------------------------------------------------------------------- screens
 
 #[repr(C)]
