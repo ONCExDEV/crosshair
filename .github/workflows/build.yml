@@ -63,12 +63,21 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      # Downloads while the app is being built.
+      - name: Get a virtual screen
+        run: |
+          cat > "$RUNNER_TEMP/get.sh" <<'EOS'
+          sudo apt-get update -q
+          sudo apt-get install -yq --no-install-recommends xvfb openbox picom xdotool imagemagick x11-utils x11-xserver-utils xterm dbus dbus-x11 libegl1 libgl1 libgl1-mesa-dri libxkbcommon0 libxkbcommon-x11-0 libxcursor1 libxi6 fonts-noto-core sway xwayland grim foot
+          echo $? > "$RUNNER_TEMP/get.done"
+          EOS
+          nohup bash "$RUNNER_TEMP/get.sh" > "$RUNNER_TEMP/get.log" 2>&1 &
       - run: cargo test --locked
       - run: cargo build --release --locked
       - name: Run it on a virtual screen
         run: |
-          sudo apt-get update -q
-          sudo apt-get install -yq --no-install-recommends xvfb openbox picom xdotool imagemagick x11-utils x11-xserver-utils xterm dbus dbus-x11 libegl1 libgl1 libgl1-mesa-dri libxkbcommon0 libxkbcommon-x11-0 libxcursor1 libxi6 fonts-noto-core sway xwayland grim foot
+          for _ in $(seq 900); do [ -f "$RUNNER_TEMP/get.done" ] && break; sleep 1; done
+          [ "$(cat "$RUNNER_TEMP/get.done")" = 0 ] || { cat "$RUNNER_TEMP/get.log"; exit 1; }
           bash ci/test-linux.sh target/release/pinpoint pictures
       - name: Prepare files
         if: always()

@@ -96,13 +96,15 @@ key = { ctrl = false, alt = false, shift = false, key = "2" }
 crosshair = 5
 key = { ctrl = false, alt = false, shift = false, key = "Mouse4" }
 TOML
+# As long as a quick finger. xdotool lets go within a millisecond.
+tap() { xdotool keydown "$1"; sleep 0.06; xdotool keyup "$1"; sleep 0.3; }
 buttons() {
   xdotool mousemove 5 700
-  a=$(colored); xdotool key 2; sleep 0.3; b=$(colored)
+  a=$(colored); tap 2; b=$(colored)
   check "$1: 2 shows another crosshair ($a, $b pixels)" "[ $a -gt 10 ] && [ $b -gt 3 ] && [ $a != $b ]"
-  xdotool click 8; sleep 0.3; n=$(colored)
+  xdotool mousedown 8; sleep 0.06; xdotool mouseup 8; sleep 0.3; n=$(colored)
   check "$1: so does a side button of the mouse ($n)" "[ $n -gt 10 ] && [ $n != $b ]"
-  xdotool keydown shift key 1 keyup shift; sleep 0.3; n=$(colored)
+  xdotool keydown shift; tap 1; xdotool keyup shift; n=$(colored)
   check "$1: 1 goes back, also with Shift down ($n)" "[ $n = $a ]"
   xdotool mousedown 3; sleep 0.3; n=$(colored); xdotool mouseup 3
   check "$1: the right mouse button hides it ($n)" "[ $n = 0 ]"
