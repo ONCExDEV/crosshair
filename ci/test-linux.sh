@@ -93,7 +93,7 @@ key = { ctrl = false, alt = false, shift = false, key = "1" }
 crosshair = 2
 key = { ctrl = false, alt = false, shift = false, key = "2" }
 [[loadouts.slots]]
-crosshair = 5
+crosshair = 4
 key = { ctrl = false, alt = false, shift = false, key = "Mouse4" }
 TOML
 # As long as a quick finger. xdotool lets go within a millisecond.
