@@ -1,13 +1,17 @@
-## Pinpoint 2.3.0 🎯
+## Pinpoint 2.4.0 🎯
 
 **Download:** [Windows](https://github.com/ONCExDEV/crosshair/releases/latest/download/Pinpoint.exe) · [Linux](https://github.com/ONCExDEV/crosshair/releases/latest/download/Pinpoint-linux-x86_64.tar.gz) · [macOS](https://github.com/ONCExDEV/crosshair/releases/latest/download/Pinpoint-macos.zip)
 
 ### New
-- **Loadouts.** Give every key or mouse button its own crosshair, for example one per weapon, and save a set per game such as Fortnite or Valorant. It turns on by itself when you play that game. Your game still gets every key press.
-- **Share a loadout** with one code. Your friend gets the buttons and all crosshairs.
-- **See-through while you aim.** Hold your right mouse button, or any other key, and the crosshair fades so you can see your target. You choose the button and how much stays visible.
+- **Change every part on its own.** Every arm, ring, corner and dot of a crosshair can be picked, moved, resized, recolored or removed separately, also when it comes from the Explorer. Want them to change together? Turn on **Change matching parts together**: drag one arm and all arms follow.
+- **The Shape and Color tabs work for every crosshair.** Size, thickness, gap, turn, round corners, dashes, filled or not, and color mixes, for everything at once or for one part. Click a part in the preview to pick it. You no longer need the editor to make an Explorer crosshair bigger.
+- **Add something**: put lines, a dot, a circle, a square, corners or an arrow on any crosshair with one click.
 
-You have 2.2? Press **Update** in Pinpoint. Your crosshairs stay as they are.
+### Changed
+- **Loadouts are clearer.** You see all your loadouts with their keys and crosshairs, and setting one up takes two steps: which key shows which crosshair, and when it is on.
+- Pinpoint now has the **Apache License 2.0**.
+
+You have 2.2 or newer? Press **Update** in Pinpoint. Your crosshairs stay as they are.
 
 See the [changelog](https://github.com/ONCExDEV/crosshair/blob/main/CHANGELOG.md) for everything.
 

@@ -95,6 +95,24 @@ key = { ctrl = false, alt = false, shift = false, key = "2" }
 [[loadouts.slots]]
 crosshair = 4
 key = { ctrl = false, alt = false, shift = false, key = "Mouse4" }
+
+[[profiles]]
+name = "Snowflake"
+cross = false
+custom = true
+[[profiles.layers]]
+name = "Arm"
+path = "6,0 18,0"
+width = 3.0
+cap = "round"
+color = [190, 90, 255, 255]
+repeat = 10
+[[profiles.layers]]
+name = "Dot"
+path = "z-2,-2 2,-2 2,2 -2,2"
+style = "fill"
+radius = 2.0
+color = [255, 230, 60, 255]
 TOML
 # As long as a quick finger. xdotool lets go within a millisecond.
 tap() { xdotool keydown "$1"; sleep 0.06; xdotool keyup "$1"; sleep 0.3; }
@@ -139,6 +157,14 @@ sleep 4; shot 7-settings; kill $ui; sleep 0.5
 sleep 4; shot 11-loadouts; kill $ui; sleep 0.5
 "$app" --settings --modal none --tab color & ui=$!
 sleep 4; shot 12-color; kill $ui; sleep 0.5
+"$app" --settings --modal none --page loadouts --loadout 0 & ui=$!
+sleep 4; shot 14-loadout; kill $ui; sleep 0.5
+"$app" --settings --modal none --sel 99 & ui=$!
+sleep 4; shot 15-shape; kill $ui; sleep 0.5
+"$app" --settings --modal none --sel 99 --part 2 --tab color & ui=$!
+sleep 4; shot 16-part-color; kill $ui; sleep 0.5
+"$app" --settings --modal none --sel 99 --page editor --layer 0 & ui=$!
+sleep 4; shot 17-editor-part; kill $ui; sleep 0.5
 "$app" --settings & ui=$!
 sleep 4; shot 13-news; kill $ui; sleep 0.5
 "$app" --quit; sleep 0.5

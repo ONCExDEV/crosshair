@@ -47,6 +47,7 @@ fn paint(c: [u8; 4], aa: bool) -> Paint<'static> {
 }
 
 fn gradient(l: &Layer, b: Rect) -> Option<Shader<'static>> {
+    let b = l.span.and_then(|[x0, y0, x1, y1]| Rect::from_ltrb(x0, y0, x1, y1)).unwrap_or(b);
     let stop = |t: f32, c: [u8; 4]| GradientStop::new(t, Color::from_rgba8(c[0], c[1], c[2], (c[3] as f32 * l.opacity) as u8));
     let stops = match l.gradient {
         Gradient::None => return None,
@@ -244,7 +245,7 @@ pub fn render_scaled(p: &Profile, hint: bool, scale: f32) -> Frame {
     let scale = scale.clamp(0.25, 16.0);
     let img = load_image(p);
     let layers = p.drawing();
-    let mut size = ((extent(p, &layers, &img) * 2.0).ceil() as u32 + 4).clamp(8, 1024);
+    let mut size = ((extent(p, &layers, &img) * 2.0 - 0.01).ceil() as u32 + 4).clamp(8, 1024);
     if hint {
         size = size.max(160);
     }

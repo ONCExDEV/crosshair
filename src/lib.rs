@@ -6,6 +6,7 @@ pub mod live;
 pub mod linux;
 #[cfg(target_os = "macos")]
 pub mod mac;
+pub mod parts;
 pub mod render;
 pub mod shortcut;
 pub mod update;

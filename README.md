@@ -56,6 +56,7 @@ Your game must run in **Borderless** or **Windowed** mode. Windows warning on fi
 |---|---|
 | 🧭 **Explorer** | 10,000 different crosshairs, from a plain dot to neon hearts, scopes, flowers and pixel art. Search, filter by kind or color, save favorites. |
 | ✏️ **Editor** | Draw, bend, straighten, move and recolor every part, down to a single point. |
+| 🧩 **Every part on its own** | Pick one arm, ring or dot and change its size, place and color, in the editor or in the normal tabs. |
 | 💡 **Glow** | A soft neon light around any crosshair. |
 | ⭐ **Your own presets** | Save what you made and find it back in the Explorer. |
 
@@ -92,7 +93,7 @@ The **Update** button inside 1.x no longer works, because `crosshair.exe` is gon
 ## Features
 
 - 🧭 **10,000 crosshairs in the Explorer.** Every one is different, and every one can be opened in the editor. They are computed when you look at them, so they add almost nothing to the size of the app.
-- ✏️ **A real editor.** Pencil, lines, curves, shapes, pixel brush, eraser, fill, symmetry, layers, gradients, dashes and more. See [The editor](#the-editor).
+- ✏️ **A real editor.** Pencil, lines, curves, shapes, pixel brush, eraser, fill, symmetry, parts, gradients, dashes and more. See [The editor](#the-editor).
 - 🎯 **Build any crosshair by clicking.** Lines, dot, circle, square, corners, arrow, or your own PNG. Click the parts you want, then drag a few sliders. The preview updates live, with smooth zoom up to 4x and background colors you choose yourself.
 - 🖼️ **20 ready-made crosshairs.** Press **+ Add** and pick one from the gallery.
 - 🔗 **Share codes, and Valorant codes too.** Copy a code and send it to a friend. Paste a Valorant crosshair code (`0;P;...`) and Pinpoint recreates it.
@@ -215,7 +216,8 @@ Open it with **Editor** on the left, or **Open in editor** on any crosshair.
 | **Tiny details** | Points (`A`), or double-click a shape: move every point, and bend the line with its handles. |
 | **Shapes** | Line `L`, pen `B`, rectangle `R`, ellipse `O`, polygon `G`, star `S`, arc `C`, and 40 ready-made figures under **+ Shape**. |
 | **Pixels and color** | Pixel brush `X`, eraser `E`, fill `F`, pick a color `I`. |
-| **Symmetry** | Everything you draw is copied around the middle while you draw. |
+| **Symmetry** | Everything you draw is copied around the middle while you draw. Every copy is a part you can change on its own. |
+| **Change parts together** | Turn on **Change matching parts together** above the list of parts: change one arm and all arms follow. `Ctrl+M` selects all matching parts. |
 | **Look around** | Scroll to zoom, hold `Space` or use the hand `H` to move. **Pixels** shows exactly what your screen will show. |
 | **Save as** | A preset in the Explorer, a share code, or a PNG picture. |
 
@@ -230,10 +232,10 @@ Open it with **Editor** on the left, or **Open in editor** on any crosshair.
 A loadout gives every button its own crosshair: press `1` for your rifle, `2` for your shotgun, and the crosshair changes with you.
 
 1. Open **Loadouts** on the left and pick your game, or **Another game**.
-2. Press **+ Add a button**, then press the key or mouse button. Combinations such as `Shift + 1` work too.
-3. Choose which crosshair it shows. **Edit** opens that crosshair in the editor.
+2. **Which key shows which crosshair?** Press **+ Add a button**, then the key or mouse button, and choose its crosshair. **Edit** opens that crosshair in the editor.
+3. **When is it on?** Choose **Only in my games** and add your games, or **Everywhere**.
 
-The loadout turns on by itself when its game is in front and starts with its first crosshair. **Use it everywhere** also turns it on in other programs. Your game still gets every press. The scroll wheel can't be used as a button.
+The loadout turns on by itself when its game is in front and starts with its first crosshair. Your game still gets every press. The scroll wheel can't be used as a button.
 
 **Share** copies a code that starts with `XL1:`. Your friend pastes it under **Loadouts** and gets the buttons, the games and all crosshairs. Your own PNG pictures are not included.
 
@@ -306,6 +308,6 @@ The output is in `target/release`. `ci/mac-app.sh` makes the macOS app out of it
 
 ## License
 
-Copyright (C) 2026 ONCExDEV
+Copyright 2026 ONCExDEV
 
-Licensed under the [GNU General Public License v3.0](LICENSE). You may use, change and share it, but anything you distribute that is based on it must also be released under the GPL-3.0 with its source code.
+Licensed under the [Apache License 2.0](LICENSE). You may use, change and share it, also in your own projects. Keep the license and the [NOTICE](NOTICE) with the name of the author, and say what you changed.

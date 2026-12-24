@@ -442,12 +442,150 @@ fn dragging_a_mirrored_copy_follows_the_mouse() {
     r.key(Key::R);
     r.drag((4.0, -2.0), (8.0, 2.0));
     r.app.cfg.profiles[0].layers[0].mirror_x = true;
+    r.app.cfg.change_together = true;
     r.key(Key::V);
     r.key(Key::Escape);
     // Grab the copy on the left and pull it further left.
     r.drag((-8.0, 1.0), (-11.0, 1.0));
-    let b = r.layers()[0].bounds();
-    assert_eq!((b.x0, b.x1), (7.0, 11.0));
+    let x: Vec<_> = r.layers().iter().map(|l| (l.bounds().x0, l.bounds().x1)).collect();
+    assert_eq!(x, [(7.0, 11.0), (-11.0, -7.0)], "the other one goes the other way");
+}
+
+/// Ten arms made with symmetry, and a dot. Just like in the Explorer.
+fn snowflake(page: Page) -> Robot {
+    let mut r = Robot::empty(page);
+    let mut arm = Layer::new("Arm", vec![Contour::line(xh::art::pt(6.0, 0.0), xh::art::pt(16.0, 0.0))]);
+    arm.repeat = 10;
+    r.app.cfg.profiles[0].layers = vec![arm, Layer::filled("Dot", vec![Contour::circle(2.0)])];
+    r.frames(3);
+    r
+}
+
+#[test]
+fn every_arm_can_be_changed_on_its_own() {
+    let mut r = snowflake(Page::Editor);
+    assert_eq!(r.layers().len(), 2, "only looking changes nothing");
+    let spot = |k: f32| ((k * 36.0).to_radians().cos() * 9.0, (k * 36.0).to_radians().sin() * 9.0);
+    for k in [0.0, 1.0, 5.0, 9.0] {
+        r.click(spot(k).0, spot(k).1);
+        assert_eq!(r.app.ed.sel, [k as usize]);
+    }
+    r.click(0.0, 0.0);
+    assert_eq!(r.app.ed.sel, [10], "and the dot");
+    assert_eq!(r.layers().len(), 2);
+    r.key(Key::Escape);
+    let before = xh::parts::separate(&r.layers()).0;
+    r.drag((9.0, 0.0), (15.0, 0.0));
+    let now = r.layers();
+    assert_eq!(now.len(), 11);
+    assert_eq!(now[0].bounds().x0, 12.0);
+    assert_eq!(now[1..], before[1..], "the rest stays where it is");
+    r.key(Key::Delete);
+    assert_eq!(r.layers().len(), 10);
+    r.key_with(Key::Z, CTRL);
+    r.key_with(Key::Z, CTRL);
+    assert_eq!(r.layers().len(), 2, "undo goes all the way back");
+}
+
+#[test]
+fn arms_change_together_when_you_want() {
+    let mut r = snowflake(Page::Editor);
+    r.click_text("Change matching parts together");
+    assert!(r.app.cfg.change_together);
+    r.drag((9.0, 0.0), (15.0, 0.0));
+    for l in &r.layers()[..10] {
+        let near = l.path[0].nodes[0].p.length();
+        assert!((near - 12.0).abs() < 0.05, "{} {near}", l.name);
+    }
+    r.key(Key::OpenBracket);
+    assert_eq!(r.layers().len(), 11);
+    r.key(Key::Delete);
+    assert_eq!(r.layers().len(), 1, "only the dot is left");
+}
+
+#[test]
+fn merged_shapes_stay_merged() {
+    let mut r = snowflake(Page::Editor);
+    r.key_with(Key::A, CTRL);
+    r.key_with(Key::G, CTRL);
+    assert_eq!(r.layers().len(), 1);
+    r.app.ed = Default::default();
+    r.frames(3);
+    r.click(9.0, 0.0);
+    r.key(Key::ArrowUp);
+    assert_eq!(r.layers().len(), 1);
+}
+
+impl Robot {
+    /// Drags the slider next to this text to the right.
+    fn pull_slider(&mut self, text: &str) {
+        let y = self.find(text)[0].y;
+        let from = pos2(1160.0 - 26.0 - 16.0 - 230.0, y);
+        self.step(0.6, vec![Event::PointerMoved(from)]);
+        self.step(0.02, vec![self.button(from, true)]);
+        self.step(0.02, vec![Event::PointerMoved(from + vec2(60.0, 0.0))]);
+        self.step(0.02, vec![self.button(from + vec2(60.0, 0.0), false)]);
+        self.frames(2);
+    }
+}
+
+#[test]
+fn a_drawing_can_be_changed_in_the_normal_tabs() {
+    let mut r = snowflake(Page::Crosshair);
+    let reach = |r: &Robot| xh::parts::bounds(r.layers().iter()).x1;
+    let was = reach(&r);
+    r.pull_slider("Size");
+    assert!(reach(&r) > was + 5.0, "{was} {}", reach(&r));
+    assert_eq!(r.layers().len(), 11);
+    // One arm, picked by clicking it in the preview.
+    let before = r.layers();
+    r.app.pick_at(before[3].bounds().center(), false);
+    r.frames(2);
+    assert_eq!(r.app.picked, [3]);
+    assert!(!r.find("Arm 4").is_empty());
+    r.pull_slider("Thickness");
+    let now = r.layers();
+    assert!(now[3].width > before[3].width + 1.0);
+    assert!((0..11).filter(|i| *i != 3).all(|i| now[i] == before[i]));
+    r.click_text("Color");
+    assert!(!r.find("Color mix").is_empty());
+}
+
+#[test]
+fn colors_go_to_the_picked_part_only() {
+    let mut r = snowflake(Page::Crosshair);
+    r.app.picked = vec![2];
+    r.app.tab = Tab::Color;
+    r.frames(2);
+    let before = xh::parts::separate(&r.layers()).0;
+    // The first swatch, right under the title.
+    let at = r.find("Arm 3").last().copied().unwrap();
+    let p = pos2(236.0 + 26.0 + 16.0 + 14.0, at.y + 30.0);
+    r.step(0.6, vec![Event::PointerMoved(p)]);
+    r.step(0.02, vec![r.button(p, true)]);
+    r.step(0.02, vec![r.button(p, false)]);
+    r.frames(2);
+    let now = r.layers();
+    assert_eq!(now.len(), 11);
+    assert_ne!(now[2].color, before[2].color);
+    assert!((0..11).filter(|i| *i != 2).all(|i| now[i].color == before[i].color));
+}
+
+#[test]
+fn adding_a_dot_to_a_drawing() {
+    let mut r = snowflake(Page::Crosshair);
+    let mut changed = false;
+    let mut p = Profile { cross: false, circle: true, ..Profile::default() };
+    p.circle_radius = 20;
+    let mut doc = r.layers();
+    xh::parts::join(&mut doc, p.drawing());
+    xh::parts::join(&mut doc, Profile::default().drawing());
+    xh::parts::join(&mut doc, Profile::default().drawing());
+    assert_ne!(doc[3].link, doc[7].link, "two crosses do not follow each other");
+    changed |= doc.len() == 11;
+    assert!(changed);
+    r.app.cfg.profiles[0].layers = doc;
+    r.frames(3);
 }
 
 #[test]
@@ -559,8 +697,10 @@ fn making_sharing_and_adding_a_loadout() {
     // The name can be emptied to type a new one.
     r.app.cfg.loadouts[0].name.clear();
     r.app.commit();
+    r.app.lo_open = false;
     r.frames(2);
-    assert_eq!(r.find("No name").len(), 1);
+    r.click_text("No name");
+    assert!(r.app.lo_open);
     r.app.cfg.loadouts[0].name = "Mine".into();
 
     r.click_text("Share");
@@ -581,7 +721,18 @@ fn making_sharing_and_adding_a_loadout() {
     r.click_nth("Edit", 1);
     assert!(r.app.page == Page::Editor);
     r.click_text("←  Done");
-    assert!(r.app.page == Page::Loadouts);
+    assert!(r.app.page == Page::Loadouts && r.app.lo_open);
+
+    // Where it is on, and the list of all loadouts.
+    r.click_text("Everywhere");
+    assert!(r.app.cfg.loadouts[1].everywhere && !r.app.cfg.loadouts[0].everywhere);
+    r.click_text("Only in my games");
+    r.click_text("Fortnite   ×");
+    assert!(r.app.cfg.loadouts[1].games.is_empty());
+    assert_eq!(r.find("Not on yet: choose a game").len(), 1);
+    r.click_text("←  All loadouts");
+    r.click_nth("Mine", 0);
+    assert_eq!((r.app.lo_open, r.app.lo), (true, 0));
 }
 
 #[test]

@@ -26,7 +26,7 @@ cat > "$app/Info.plist" <<PLIST
 	<key>LSMinimumSystemVersion</key><string>11.0</string>
 	<key>LSUIElement</key><true/>
 	<key>NSHighResolutionCapable</key><true/>
-	<key>NSHumanReadableCopyright</key><string>Copyright (c) 2026 ONCExDEV. GPL-3.0 License.</string>
+	<key>NSHumanReadableCopyright</key><string>Copyright (c) 2026 ONCExDEV. Apache License 2.0.</string>
 </dict>
 </plist>
 PLIST

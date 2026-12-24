@@ -1,5 +1,16 @@
 # Changelog
 
+## 2.4.0
+
+### New
+- **Change every part on its own.** Every arm, ring, corner and dot of a crosshair can be picked, moved, resized, recolored or removed separately, also when it comes from the Explorer. Want them to change together? Turn on **Change matching parts together**: drag one arm and all arms follow.
+- **The Shape and Color tabs work for every crosshair.** Size, thickness, gap, turn, round corners, dashes, filled or not, and color mixes, for everything at once or for one part. Click a part in the preview to pick it. You no longer need the editor to make an Explorer crosshair bigger.
+- **Add something**: put lines, a dot, a circle, a square, corners or an arrow on any crosshair with one click.
+
+### Changed
+- **Loadouts are clearer.** You see all your loadouts with their keys and crosshairs, and setting one up takes two steps: which key shows which crosshair, and when it is on.
+- Pinpoint now has the **Apache License 2.0**.
+
 ## 2.3.0
 
 ### New

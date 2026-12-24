@@ -240,15 +240,17 @@ impl Profile {
             let len_v = if self.cross_split { self.cross_len_v as f32 } else { len };
             let mut lines = vec![
                 ("Right line", len, pt(odd + gap, m), pt(odd + gap + len, m)),
-                ("Left line", len, pt(-gap - len, m), pt(-gap, m)),
+                ("Left line", len, pt(-gap, m), pt(-gap - len, m)),
                 ("Bottom line", len_v, pt(m, odd + gap), pt(m, odd + gap + len_v)),
             ];
             if !self.t_style {
-                lines.push(("Top line", len_v, pt(m, -gap - len_v), pt(m, -gap)));
+                lines.push(("Top line", len_v, pt(m, -gap), pt(m, -gap - len_v)));
             }
-            for (name, len, a, b) in lines {
+            for (k, (name, len, a, b)) in lines.into_iter().enumerate() {
                 if len > 0.0 {
-                    v.push(turned(Layer { width: self.cross_thick as f32, ..look.with_path(name, vec![Contour::line(a, b)]) }, self.rotation));
+                    // They belong together, each turned its own way.
+                    let turn = [0.0, 180.0, 90.0, 270.0][k];
+                    v.push(turned(Layer { width: self.cross_thick as f32, link: 1, turn, ..look.with_path(name, vec![Contour::line(a, b)]) }, self.rotation));
                 }
             }
         }
@@ -295,14 +297,18 @@ impl Profile {
         set(&mut self.color);
         set(&mut self.glow_color);
         self.dot_own_color = false;
-        for l in self.layers.iter_mut().filter(|l| !l.erase) {
-            set(&mut l.color);
-            set(&mut l.fill_color);
-            match l.gradient {
-                art::Gradient::Rainbow => l.gradient = art::Gradient::None,
-                _ => l.color2 = art::shift_hue(l.color, 50.0),
-            }
-        }
+        self.layers.iter_mut().filter(|l| !l.erase).for_each(|l| tint(l, c));
+    }
+}
+
+/// Gives one part a color.
+pub fn tint(l: &mut Layer, c: [u8; 3]) {
+    let set = |x: &mut [u8; 4]| *x = [c[0], c[1], c[2], x[3]];
+    set(&mut l.color);
+    set(&mut l.fill_color);
+    match l.gradient {
+        art::Gradient::Rainbow => l.gradient = art::Gradient::None,
+        _ => l.color2 = art::shift_hue(l.color, 50.0),
     }
 }
 
@@ -506,7 +512,7 @@ impl Loadout {
 }
 
 /// Raise this when there is something new to show in the "What's new" screen.
-pub const NEWS: u32 = 1;
+pub const NEWS: u32 = 2;
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 #[serde(default)]
@@ -538,6 +544,8 @@ pub struct Config {
     pub preview_color: usize,
     /// Use the half light, half dark background instead.
     pub preview_split: bool,
+    /// Changing one part also changes the parts that belong with it.
+    pub change_together: bool,
     pub hotkeys: Hotkeys,
     pub profiles: Vec<Profile>,
     pub loadouts: Vec<Loadout>,
@@ -559,6 +567,7 @@ impl Default for Config {
             preview_colors: default_preview_colors(),
             preview_color: 0,
             preview_split: false,
+            change_together: false,
             hotkeys: Hotkeys::default(),
             profiles: default_profiles(),
             loadouts: Vec::new(),

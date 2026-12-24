@@ -168,7 +168,7 @@ impl Contour {
         }
     }
 
-    fn reverse(&mut self) {
+    pub fn reverse(&mut self) {
         self.nodes.reverse();
         for n in &mut self.nodes {
             std::mem::swap(&mut n.i, &mut n.o);
@@ -543,6 +543,16 @@ pub struct Layer {
     pub repeat: u32,
     pub mirror_x: bool,
     pub mirror_y: bool,
+
+    /// Kept in one piece on purpose, for example after merging.
+    pub whole: bool,
+    /// The area a gradient runs over. Without it: the shape itself.
+    pub span: Option<[f32; 4]>,
+    /// Parts with the same number belong together, 0 is none. `turn` and
+    /// `flip` say how this one is placed, see `parts`.
+    pub link: u32,
+    pub turn: f32,
+    pub flip: bool,
 }
 
 impl Default for Layer {
@@ -573,6 +583,11 @@ impl Default for Layer {
             repeat: 1,
             mirror_x: false,
             mirror_y: false,
+            whole: false,
+            span: None,
+            link: 0,
+            turn: 0.0,
+            flip: false,
         }
     }
 }
@@ -582,6 +597,12 @@ impl Default for Layer {
 pub struct Placement {
     pub tf: Transform,
     flipped: bool,
+}
+
+impl Placement {
+    pub fn flipped(&self) -> bool {
+        self.flipped
+    }
 }
 
 impl Layer {
@@ -595,7 +616,7 @@ impl Layer {
 
     /// Another shape with the looks of this layer.
     pub fn with_path(&self, name: &str, path: Vec<Contour>) -> Self {
-        Self { name: name.into(), path, hidden: false, locked: false, ..self.clone() }
+        Self { name: name.into(), path, hidden: false, locked: false, whole: false, span: None, link: 0, turn: 0.0, flip: false, ..self.clone() }
     }
 
     /// Where the shape and its symmetric copies go. The first one is the
@@ -654,6 +675,14 @@ impl Layer {
     pub fn transform(&mut self, tf: Transform) {
         for c in &mut self.path {
             c.transform(tf);
+        }
+        if let Some(s) = &mut self.span {
+            // The colors move and grow along. Turning keeps their direction.
+            let mut mid = pt((s[0] + s[2]) / 2.0, (s[1] + s[3]) / 2.0);
+            tf.map_point(&mut mid);
+            let k = (tf.sx * tf.sy - tf.kx * tf.ky).abs().sqrt();
+            let (w, h) = ((s[2] - s[0]) / 2.0 * k, (s[3] - s[1]) / 2.0 * k);
+            *s = [mid.x - w, mid.y - h, mid.x + w, mid.y + h];
         }
     }
 
@@ -716,6 +745,8 @@ impl Layer {
             self.dash = self.dash.max(0.25);
         }
         self.repeat = self.repeat.clamp(1, 72);
+        fix(&mut self.turn, -360.0, 360.0, 0.0);
+        self.span = self.span.filter(|s| s.iter().all(|v| v.is_finite() && v.abs() < 4.0 * LIMIT));
         for n in self.path.iter_mut().flat_map(|c| &mut c.nodes) {
             for p in [&mut n.p, &mut n.i, &mut n.o] {
                 fix(&mut p.x, -LIMIT, LIMIT, 0.0);
@@ -753,6 +784,8 @@ impl Layer {
                 (v.x, v.y) = (saved(v.x), saved(v.y));
             }
         }
+        self.turn = saved(self.turn);
+        self.span = self.span.map(|s| s.map(saved));
     }
 }
 

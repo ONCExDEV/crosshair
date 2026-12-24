@@ -7,6 +7,7 @@
 use super::*;
 use xh::art::{self, pt, Bounds, Cap, Contour, Gradient, Join, Layer, Node, Style};
 use xh::library;
+use xh::parts;
 
 type Pt = tiny_skia::Point;
 use tiny_skia::Transform;
@@ -14,6 +15,8 @@ use tiny_skia::Transform;
 /// Holding the mouse still this long turns a drawn line into a perfect one.
 const HOLD_SECONDS: f64 = 0.45;
 const ZOOMS: [f32; 14] = [1.0, 2.0, 3.0, 4.0, 6.0, 8.0, 10.0, 12.0, 16.0, 20.0, 24.0, 32.0, 48.0, 64.0];
+/// Explains the setting, also on the other pages.
+pub(super) const TOGETHER_TIP: &str = "On: drag one arm and all arms follow. Off: every part changes on its own.";
 const PANEL: f32 = 296.0;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -38,7 +41,7 @@ pub enum Tool {
 
 /// Tool, name, key, and the help text under the canvas.
 const TOOLS: [(Tool, &str, egui::Key, &str); 15] = [
-    (Tool::Select, "Select and move", egui::Key::V, "Click a shape to select it, drag to move. Shift: select more. Alt + drag: copy. Double-click: edit its points."),
+    (Tool::Select, "Select and move", egui::Key::V, "Click any part to select it, drag to move. Shift: select more. Ctrl+M: all matching parts. Alt + drag: copy. Double-click: edit its points."),
     (Tool::Points, "Points and bend", egui::Key::A, "Drag a line to bend it. Drag a point to move it. Double-click a line to add a point, or a point to make it smooth or sharp. Delete removes it."),
     (Tool::Pencil, "Pencil", egui::Key::P, "Draw freely. Hold still before letting go: your line becomes perfectly straight, a loop becomes a perfect circle. Shift: always straight."),
     (Tool::Line, "Straight line", egui::Key::L, "Drag to draw a straight line. Shift: steps of 15 degrees. Alt: grow from the middle."),
@@ -96,6 +99,12 @@ pub struct Editor {
     /// The look and symmetry of what is drawn next.
     brush: Layer,
     pub sel: Vec<usize>,
+    /// Changing one part also changes the parts that belong with it.
+    together: bool,
+    /// This change is only for what is selected, such as a new order.
+    alone: bool,
+    /// How many times "Around the middle" copies.
+    around: u32,
     nodes: Vec<NodeRef>,
     drag: Drag,
     draft: Option<Layer>,
@@ -133,6 +142,9 @@ impl Default for Editor {
             tool: Tool::Select,
             brush: Layer { fill_color: [0, 255, 102, 90], ..Layer::default() },
             sel: Vec::new(),
+            together: false,
+            alone: false,
+            around: 4,
             nodes: Vec::new(),
             drag: Drag::None,
             draft: None,
@@ -186,7 +198,10 @@ enum Cmd {
     CloseOpen,
     Merge,
     Split,
-    Bake,
+    /// Selects the parts that belong together.
+    Matching,
+    Around(u32),
+    Mirror(bool, bool),
     ToGrid,
 }
 
@@ -285,6 +300,10 @@ impl Editor {
         if self.sel.is_empty() {
             return;
         }
+        self.alone |= matches!(cmd, Cmd::Front | Cmd::Back | Cmd::Forward | Cmd::Backward | Cmd::Merge | Cmd::Split | Cmd::Around(_) | Cmd::Mirror(..));
+        if cmd == Cmd::Matching || (self.together && matches!(cmd, Cmd::Delete | Cmd::Cut)) {
+            self.sel = self.matching(doc);
+        }
         let b = self.bounds(doc);
         let mid = b.center();
         let picked: Vec<usize> = self.sel.iter().copied().filter(|i| !doc[*i].locked).collect();
@@ -337,14 +356,12 @@ impl Editor {
                 for i in &picked {
                     path.extend(placed(&doc[*i]));
                 }
-                let l = Layer { repeat: 1, mirror_x: false, mirror_y: false, path, ..doc[picked[0]].clone() };
+                let l = Layer { repeat: 1, mirror_x: false, mirror_y: false, whole: true, ..doc[picked[0]].with_path("Merged shape", path) };
                 self.remove(&picked, doc);
                 self.add(doc, l);
             }
-            Cmd::Bake => all(doc, &mut |l| {
-                l.path = placed(l);
-                (l.repeat, l.mirror_x, l.mirror_y) = (1, false, false);
-            }),
+            Cmd::Around(n) => all(doc, &mut |l| l.repeat = n),
+            Cmd::Mirror(x, y) => all(doc, &mut |l| (l.mirror_x, l.mirror_y) = (x, y)),
             Cmd::Split => {
                 let mut parts = Vec::new();
                 for i in &picked {
@@ -356,6 +373,23 @@ impl Editor {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// What is selected, plus every part that belongs with it.
+    fn matching(&self, doc: &[Layer]) -> Vec<usize> {
+        let links: Vec<u32> = self.sel.iter().map(|i| doc[*i].link).filter(|l| *l != 0).collect();
+        (0..doc.len()).filter(|i| self.sel.contains(i) || links.contains(&doc[*i].link)).collect()
+    }
+
+    /// Makes real parts of symmetry and of loose pieces. What was selected
+    /// stays selected.
+    fn take_apart(&mut self, doc: &mut Vec<Layer>) {
+        let (v, from) = parts::separate(doc);
+        if v.len() != doc.len() {
+            self.sel = (0..v.len()).filter(|i| self.sel.contains(&from[*i])).collect();
+            self.nodes.clear();
+            *doc = v;
         }
     }
 
@@ -375,6 +409,8 @@ impl Editor {
         if shift {
             v.iter_mut().for_each(|l| l.transform(Transform::from_translate(2.0, 2.0)));
         }
+        // A copy does not follow the original.
+        v.iter_mut().for_each(|l| l.link = 0);
         let at = doc.len();
         doc.extend(v);
         self.sel = (at..doc.len()).collect();
@@ -699,7 +735,7 @@ impl Editor {
             Some(i) if has_pixel(&doc[i], cell) => {}
             Some(i) => doc[i].path.push(square),
             None => {
-                let l = Layer { style: Style::Fill, crisp: true, gradient: Gradient::None, radius: 0.0, ..self.brush.with_path("Pixels", vec![square]) };
+                let l = Layer { style: Style::Fill, crisp: true, whole: true, gradient: Gradient::None, radius: 0.0, ..self.brush.with_path("Pixels", vec![square]) };
                 self.add(doc, l);
             }
         }
@@ -797,7 +833,7 @@ impl Editor {
     fn snap_move(&mut self, d: Pt, orig: &[(usize, Layer)], doc: &[Layer], ppp: f32) -> Pt {
         let b = orig.iter().map(|(_, l)| l.bounds()).fold(Bounds::EMPTY, Bounds::union);
         let near = 5.0 * ppp / self.zoom;
-        let others: Vec<Bounds> = doc.iter().enumerate().filter(|(i, l)| !l.hidden && !orig.iter().any(|o| o.0 == *i)).map(|(_, l)| l.bounds()).collect();
+        let others: Vec<Bounds> = doc.iter().enumerate().filter(|(i, l)| !l.hidden && !orig.iter().any(|o| o.0 == *i || (self.together && l.link != 0 && o.1.link == l.link))).map(|(_, l)| l.bounds()).collect();
         let step = self.step;
         let axis = |d: f32, lo: f32, hi: f32, lines: Vec<f32>| {
             let mid = (lo + hi) / 2.0;
@@ -1029,6 +1065,7 @@ impl Editor {
                 Event::Key { key, pressed: true, .. } if mods.command => match key {
                     Key::A => self.run(Cmd::SelectAll, doc, ctx),
                     Key::D => self.run(Cmd::Duplicate, doc, ctx),
+                    Key::M => self.run(Cmd::Matching, doc, ctx),
                     Key::G => self.run(if mods.shift { Cmd::Split } else { Cmd::Merge }, doc, ctx),
                     Key::Num0 => self.fit = true,
                     _ => {}
@@ -1260,7 +1297,14 @@ impl Editor {
             }
         };
         let quiet = matches!(self.drag, Drag::Draw { .. } | Drag::Freehand { .. });
-        for i in self.sel.iter().filter(|_| !quiet) {
+        // Fainter: the parts that change along, and what a click would select.
+        let mut also = if self.together { self.matching(doc) } else { Vec::new() };
+        if let (Some(at), Drag::None, Tool::Select) = (mouse, &self.drag, self.tool) {
+            also.extend(self.top_hit(doc, self.to_art(ppp, at), 6.0 * ppp / self.zoom).map(|h| h.0));
+        }
+        also.retain(|i| !self.sel.contains(i));
+        for i in self.sel.iter().chain(&also).filter(|_| !quiet) {
+            let thin = if also.contains(i) { Stroke::new(1.0_f32, ACCENT.gamma_multiply(0.55)) } else { thin };
             for c in &doc[*i].path {
                 let mut v: Vec<Pos2> = c.flatten().into_iter().map(s).collect();
                 if c.closed && !v.is_empty() {
@@ -1420,7 +1464,10 @@ impl App {
         if ed.profile != Some(self.sel) {
             ed.begin(self.sel);
         }
-        let before = self.cfg.profiles[self.sel].drawing();
+        // Every part can be picked on its own. That is only written down once
+        // something really changes.
+        let before = parts::separate(&self.cfg.profiles[self.sel].drawing()).0;
+        (ed.together, ed.alone) = (self.cfg.change_together, false);
         let mut doc = before.clone();
         ed.check_selection(&doc);
         if self.modal == Modal::None && self.rec.is_none() {
@@ -1455,7 +1502,7 @@ impl App {
             });
         });
         egui::SidePanel::right("ed_props").exact_width(PANEL).resizable(false).frame(side_frame(12.0, 10.0)).show(ctx, |ui| {
-            self.layer_list(ui, &mut ed, &mut doc);
+            self.layer_list(ui, &mut ed, &mut doc, changed);
             egui::CentralPanel::default().frame(egui::Frame::none()).show_inside(ui, |ui| {
                 ui.horizontal(|ui| {
                     for (v, label) in [(Panel::Shape, "Shape"), (Panel::Whole, "Whole crosshair")] {
@@ -1489,6 +1536,12 @@ impl App {
             ed.finish_pen(&mut doc);
             ed.profile = None;
             self.page = self.ed_back;
+        }
+        if ed.together && !ed.alone {
+            parts::follow(&before, &mut doc);
+        }
+        if matches!(ed.drag, Drag::None) {
+            ed.take_apart(&mut doc);
         }
         if doc != before {
             let p = &mut self.cfg.profiles[self.sel];
@@ -1557,7 +1610,7 @@ impl App {
             ui.separator();
             item(ui, some, "Merge into one shape", "Ctrl+G", Cmd::Merge);
             item(ui, some, "Split into separate shapes", "Ctrl+Shift+G", Cmd::Split);
-            item(ui, some, "Make copies separate from symmetry", "", Cmd::Bake);
+            item(ui, some, "Select matching parts", "Ctrl+M", Cmd::Matching);
         });
 
         // Symmetry for new shapes.
@@ -1660,11 +1713,11 @@ impl App {
         leave
     }
 
-    fn layer_list(&mut self, ui: &mut Ui, ed: &mut Editor, doc: &mut Vec<Layer>) {
-        egui::TopBottomPanel::bottom("ed_layers").exact_height(186.0).resizable(false).show_separator_line(false).frame(egui::Frame::none()).show_inside(ui, |ui| {
+    fn layer_list(&mut self, ui: &mut Ui, ed: &mut Editor, doc: &mut Vec<Layer>, changed: &mut bool) {
+        egui::TopBottomPanel::bottom("ed_layers").exact_height(222.0).resizable(false).show_separator_line(false).frame(egui::Frame::none()).show_inside(ui, |ui| {
             ui.separator();
             ui.horizontal(|ui| {
-                ui.label(RichText::new(format!("LAYERS  {}", doc.len())).font(bold(11.0)).color(MUTED));
+                ui.label(RichText::new(format!("PARTS  {}", doc.len())).font(bold(11.0)).color(MUTED));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().button_padding = vec2(7.0, 1.0);
                     ui.spacing_mut().item_spacing.x = 4.0;
@@ -1679,6 +1732,9 @@ impl App {
                     }
                 });
             });
+            if ui.checkbox(&mut self.cfg.change_together, RichText::new("Change matching parts together").size(13.0)).on_hover_text(TOGETHER_TIP).changed() {
+                *changed = true;
+            }
             if doc.is_empty() {
                 hint(ui, "Nothing here yet. Pick a tool on the left and draw, or press + Shape.");
             }
@@ -1757,27 +1813,18 @@ impl App {
             });
         });
         section(ui, "Size and turn", |ui| {
-            let all = |doc: &mut Vec<Layer>, tf: Transform, width: f32| {
-                for l in doc.iter_mut() {
-                    l.transform(tf);
-                    l.width = (l.width * width).clamp(0.1, 100.0);
-                    l.radius *= width;
-                    l.dash *= width;
-                    l.dash_gap *= width;
-                }
-            };
             ui.spacing_mut().button_padding.x = 8.0;
             ui.horizontal(|ui| {
                 for (t, k) in [("Smaller", 1.0 / 1.1), ("Bigger", 1.1), ("Half", 0.5), ("Double", 2.0)] {
                     if ui.button(t).clicked() {
-                        all(doc, Transform::from_scale(k, k), k);
+                        doc.iter_mut().for_each(|l| parts::grow(l, k, pt(0.0, 0.0)));
                     }
                 }
             });
             ui.horizontal(|ui| {
                 for (t, d) in [("-45°", -45.0), ("-5°", -5.0), ("+5°", 5.0), ("+45°", 45.0)] {
                     if ui.button(t).clicked() {
-                        all(doc, Transform::from_rotate(d), 1.0);
+                        doc.iter_mut().for_each(|l| l.transform(Transform::from_rotate(d)));
                     }
                 }
             });
@@ -1975,13 +2022,23 @@ fn shape_panel(ui: &mut Ui, ed: &mut Editor, doc: &mut Vec<Layer>) {
         });
     }
     section(ui, "Symmetry", |ui| {
-        prop(ui, "Around", |ui| small_slider(ui, &mut e.repeat, 1..=36, "x"));
-        let mut ignore = false;
-        check(ui, "Mirror left and right", &mut e.mirror_x, &mut ignore);
-        check(ui, "Mirror up and down", &mut e.mirror_y, &mut ignore);
-        if !next && e.copies().len() > 1 {
-            to(ui, "Make the copies separate", "Turns the copies into real lines you can edit one by one", Cmd::Bake);
+        if next {
+            prop(ui, "Around", |ui| small_slider(ui, &mut e.repeat, 1..=36, "x"));
+            let mut ignore = false;
+            check(ui, "Mirror left and right", &mut e.mirror_x, &mut ignore);
+            check(ui, "Mirror up and down", &mut e.mirror_y, &mut ignore);
+            return;
         }
+        ui.horizontal(|ui| {
+            ui.spacing_mut().button_padding = vec2(7.0, 2.0);
+            ui.add(egui::DragValue::new(&mut ed.around).range(2..=36).suffix(" x"));
+            to(ui, "Copy around the middle", "Every copy becomes a part you can change on its own", Cmd::Around(ed.around));
+        });
+        ui.horizontal(|ui| {
+            ui.spacing_mut().button_padding = vec2(7.0, 2.0);
+            to(ui, "Mirror copy ↔", "Adds the same shape on the other side", Cmd::Mirror(true, false));
+            to(ui, "Mirror copy ↕", "Adds the same shape above or below", Cmd::Mirror(false, true));
+        });
     });
     section(ui, "Extra", |ui| {
         let mut ignore = false;
@@ -2094,7 +2151,7 @@ fn check(ui: &mut Ui, label: &str, v: &mut bool, changed: &mut bool) {
     *changed |= ui.checkbox(v, RichText::new(label).size(13.5)).changed();
 }
 
-fn choice<T: PartialEq + Copy>(ui: &mut Ui, id: &str, v: &mut T, opts: &[(T, &str)]) {
+pub(super) fn choice<T: PartialEq + Copy>(ui: &mut Ui, id: &str, v: &mut T, opts: &[(T, &str)]) {
     let cur = opts.iter().find(|o| o.0 == *v).map(|o| o.1).unwrap_or("");
     egui::ComboBox::from_id_salt(id).width(130.0).selected_text(cur).show_ui(ui, |ui| {
         for (x, label) in opts {
@@ -2274,7 +2331,7 @@ fn tool_button(ui: &mut Ui, t: Tool, on: bool) -> egui::Response {
 }
 
 /// A layer drawn to fill its little picture in the list.
-fn icon_of(l: &Layer) -> Layer {
+pub(super) fn icon_of(l: &Layer) -> Layer {
     let mut l = Layer { hidden: false, erase: false, color: if l.erase { [255, 196, 92, 255] } else { l.color }, ..l.clone() };
     let single = l.copies().len() == 1;
     let b = l.bounds();

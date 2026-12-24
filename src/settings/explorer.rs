@@ -313,8 +313,7 @@ impl App {
             Do::Combine => {
                 let mine = &mut self.cfg.profiles[self.sel];
                 let mut layers = mine.drawing();
-                layers.extend(p.drawing());
-                layers.truncate(xh::art::MAX_LAYERS);
+                xh::parts::join(&mut layers, p.drawing());
                 mine.layers = layers;
                 mine.custom = true;
                 let to = mine.name.clone();

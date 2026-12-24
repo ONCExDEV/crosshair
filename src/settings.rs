@@ -6,6 +6,7 @@
 //! "My crosshairs", and a main area with a live preview and four tabs (Shape,
 //! Color, Position, Games). Everything else lives under Settings.
 
+mod drawing;
 mod editor;
 mod explorer;
 mod loadouts;
@@ -192,6 +193,8 @@ struct App {
     rec: Option<loadouts::Recorder>,
     /// The loadout that is open.
     lo: usize,
+    /// Show that loadout instead of the list.
+    lo_open: bool,
     /// Where the editor goes back to.
     ed_back: Page,
     /// Show the preview see-through, as it is while the button is held.
@@ -208,6 +211,9 @@ struct App {
     upd_error: Option<String>,
 
     ed: editor::Editor,
+    /// Parts picked in the Shape and Color tabs, and of which crosshair.
+    picked: Vec<usize>,
+    picked_in: usize,
     ex: explorer::Explorer,
 
     undo: Vec<Snapshot>,
@@ -287,6 +293,7 @@ impl App {
             listening: None,
             rec: None,
             lo: 0,
+            lo_open: false,
             ed_back: Page::Crosshair,
             peek: false,
             ask_shortcuts: false,
@@ -298,6 +305,8 @@ impl App {
             install_rx: None,
             upd_error: None,
             ed: Default::default(),
+            picked: Vec::new(),
+            picked_in: 0,
             ex: Default::default(),
             undo: Vec::new(),
             redo: Vec::new(),
@@ -340,6 +349,12 @@ impl App {
             Some("games") => Tab::Games,
             _ => Tab::Shape,
         };
+        if let Some(n) = arg("--loadout").and_then(|n| n.parse().ok()) {
+            (app.lo, app.lo_open) = (n, true);
+        }
+        if let Some(n) = arg("--part").and_then(|n| n.parse().ok()) {
+            app.picked = vec![n];
+        }
         match arg("--modal").as_deref() {
             Some("gallery") => app.modal = Modal::Gallery,
             Some("welcome") => app.modal = Modal::Welcome,
@@ -350,6 +365,7 @@ impl App {
         }
         if let Some(n) = arg("--sel").and_then(|s| s.parse::<usize>().ok()) {
             app.sel = n.min(app.cfg.profiles.len() - 1);
+            app.picked_in = app.sel;
         }
         if let Some(z) = arg("--zoom").and_then(|s| s.parse::<u32>().ok()) {
             app.zoom = z.clamp(1, 4);
@@ -777,6 +793,7 @@ impl App {
         }
         if nav_row(ui, "Loadouts", Nav::Loadouts, self.page == Page::Loadouts).on_hover_text("A crosshair per key, in a set per game").clicked() {
             self.page = Page::Loadouts;
+            self.lo_open = false;
         }
         ui.add_space(12.0);
 
@@ -847,7 +864,7 @@ impl App {
     fn preview(&mut self, ui: &mut Ui, changed: &mut bool) {
         self.update_preview(ui.ctx());
         let ppp = ui.ctx().pixels_per_point();
-        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 196.0), Sense::hover());
+        let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 196.0), Sense::click());
         let painter = ui.painter_at(rect);
         let r = 12.0;
         if self.cfg.preview_split {
@@ -869,6 +886,14 @@ impl App {
             let p = &self.cfg.profiles[self.sel];
             let left = if self.peek && p.fade { p.fade_to } else { 1.0 };
             painter.image(t.id(), Rect::from_min_size(min, s), uv, Color32::WHITE.gamma_multiply(left));
+            let middle = min + s / 2.0;
+            if p.custom && matches!(self.tab, Tab::Shape | Tab::Color) {
+                if let Some(at) = resp.interact_pointer_pos().filter(|_| resp.clicked()) {
+                    let d = (at - middle) / self.zoom as f32;
+                    self.pick_at(xh::art::pt(d.x, d.y), ui.input(|i| i.modifiers.shift || i.modifiers.command));
+                }
+            }
+            self.draw_picked(&painter, middle);
         }
 
         // Background colors and zoom, under the preview.
@@ -1016,22 +1041,8 @@ impl App {
 
     fn tab_shape(&mut self, ui: &mut Ui, changed: &mut bool) {
         if self.cfg.profiles[self.sel].custom {
-            let mut edit = false;
-            let p = &mut self.cfg.profiles[self.sel];
             ui.add_space(4.0);
-            part_card(ui, "Made in the editor", "This crosshair is a drawing, so you change its shape in the editor.", |ui| {
-                row(ui, "Change the drawing", &format!("{} layers", p.layers.len()), |ui| edit |= primary(ui, "Open in editor"));
-                row(ui, "Go back to simple parts", "Removes the drawing and shows the sliders again. You can undo this.", |ui| {
-                    if ui.button("Remove the drawing").clicked() {
-                        p.custom = false;
-                        p.layers.clear();
-                        *changed = true;
-                    }
-                });
-            });
-            if edit {
-                self.open_editor();
-            }
+            self.drawing_shape(ui, changed);
             return;
         }
         let p = &mut self.cfg.profiles[self.sel];
@@ -1124,20 +1135,18 @@ impl App {
     }
 
     fn tab_color(&mut self, ui: &mut Ui, changed: &mut bool) {
-        let p = &mut self.cfg.profiles[self.sel];
         ui.add_space(4.0);
-        part_card(ui, "Color", if p.custom { "Gives the whole drawing one color. Use the editor to color one part." } else { "" }, |ui| {
-            ui.add_space(6.0);
-            let mut c = p.color;
-            if swatch_row(ui, &mut c, &SWATCHES) {
-                if p.custom {
-                    p.recolor([c[0], c[1], c[2]]);
-                } else {
-                    p.color = c;
-                }
-                *changed = true;
+        let drawn = self.cfg.profiles[self.sel].custom;
+        if drawn {
+            self.drawing_color(ui, changed);
+        }
+        let p = &mut self.cfg.profiles[self.sel];
+        part_card(ui, if drawn { "Whole crosshair" } else { "Color" }, "", |ui| {
+            if !drawn {
+                ui.add_space(6.0);
+                *changed |= swatch_row(ui, &mut p.color, &SWATCHES);
+                ui.add_space(4.0);
             }
-            ui.add_space(4.0);
             row(ui, "See-through", "100% is fully solid", |ui| {
                 let mut pct = (p.opacity * 100.0).round() as u32;
                 if slider(ui, &mut pct, 5..=100, " %") {
@@ -1321,6 +1330,11 @@ impl App {
                 self.refresh_shortcuts();
             }
 
+            caption(ui, "Drawing");
+            card(ui, |ui| {
+                row(ui, "Change matching parts together", editor::TOGETHER_TIP, |ui| *changed |= toggle(ui, &mut self.cfg.change_together));
+            });
+
             caption(ui, "Games");
             card(ui, |ui| {
                 row(ui, "Switch crosshair per game", "Uses the Games tab of each crosshair", |ui| *changed |= toggle(ui, &mut self.cfg.auto_switch));
@@ -1433,7 +1447,7 @@ impl App {
                         sys::open_folder(&config::dir());
                     }
                 });
-                row(ui, "Source code", "Free and open source (GPL-3.0)", |ui| {
+                row(ui, "Source code", "Free and open source (Apache 2.0)", |ui| {
                     if ui.button("GitHub").clicked() {
                         sys::open_url(update::PROJECT_PAGE);
                     }
