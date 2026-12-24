@@ -63,7 +63,8 @@ sleep 1.5
 xterm -fullscreen -bg '#404040' & game=$!
 sleep 2; n=$(colored); shot 3-fullscreen
 check "it stays above a fullscreen program ($n)" "[ $n -gt 10 ]"
-sed -i '0,/^games = .*/s//games = ["xterm"]/; s/^hide_outside_games = .*/hide_outside_games = true/' "$cfg"
+# See-through is on by default and looks at a button; without it nothing runs.
+sed -i 's/^fade = .*/fade = false/; 0,/^games = .*/s//games = ["xterm"]/; s/^hide_outside_games = .*/hide_outside_games = true/' "$cfg"
 "$app" --quit; sleep 0.5; "$app" --background & sleep 1.5; pid=$(pgrep -f -- '--background' | head -1)
 ticks() { awk '{print $14 + $15}' "/proc/$pid/stat"; }
 a=$(ticks); sleep 5; b=$(ticks)

@@ -38,7 +38,10 @@ check "pinpoint --next" "grep -q '^active = 1' '$cfg'"
 "$app" --move; sleep 1; screencapture -x "$out/2-moving.png"; "$app" --move; sleep 1
 check "moving and putting it down changes nothing by itself" "! grep -E '^offset_[xy] = ' '$cfg' | grep -qv '= 0$'"
 cpu() { ps -o time= -p $pid | tr -d ' '; }
-sleep 3; a=$(cpu); sleep 20; b=$(cpu)
+# See-through is on by default and looks at a button; without it nothing runs.
+"$app" --quit; sleep 2; sed -i '' 's/^fade = .*/fade = false/' "$cfg"
+"$app" --background & pid=$!
+sleep 6; a=$(cpu); sleep 20; b=$(cpu)
 used=$(echo "$a $b" | awk '{split($1,x,":"); split($2,y,":"); printf "%d", (y[1]*60+y[2]-x[1]*60-x[2])*100+0.5}')
 check "no CPU while idle ($used hundredths of a second in 20 s)" "[ $used -le 2 ]"
 echo "      memory: $(($(ps -o rss= -p $pid) / 1024)) MB, $(footprint $pid 2>/dev/null | grep -m1 -i footprint)"
