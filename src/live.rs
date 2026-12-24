@@ -166,7 +166,8 @@ mod tests {
     fn see_through_by_holding_or_switching() {
         let (mut c, mut l) = (config(), Live::default());
         let p = &mut c.profiles[0];
-        assert!(!l.look_at_fade(p, &|_| true), "off by default");
+        p.fade = false;
+        assert!(!l.look_at_fade(p, &|_| true), "turned off");
         (p.fade, p.fade_to) = (true, 0.25);
         let right = |k: &str| k == "Mouse2";
         l.look_at_fade(p, &|_| false);
@@ -186,6 +187,8 @@ mod tests {
     #[test]
     fn nothing_to_do_means_nothing_to_look_at() {
         let (mut c, mut l) = (config(), Live::default());
+        assert!(l.wants(&c, &c.profiles[0]), "see-through is on by default");
+        c.profiles.iter_mut().for_each(|p| p.fade = false);
         assert!(!l.wants(&c, &c.profiles[0]));
         c.profiles[0].fade = true;
         assert!(l.wants(&c, &c.profiles[0]));

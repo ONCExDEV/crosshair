@@ -151,7 +151,7 @@ impl Default for Profile {
             glow_strength: 1.5,
             glow_own_color: false,
             glow_color: [0, 229, 255, 255],
-            fade: false,
+            fade: true,
             fade_to: 0.3,
             fade_key: Hotkey::just("Mouse2"),
             fade_switch: false,
@@ -512,7 +512,7 @@ impl Loadout {
 }
 
 /// Raise this when there is something new to show in the "What's new" screen.
-pub const NEWS: u32 = 2;
+pub const NEWS: u32 = 3;
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 #[serde(default)]
@@ -546,6 +546,10 @@ pub struct Config {
     pub preview_split: bool,
     /// Changing one part also changes the parts that belong with it.
     pub change_together: bool,
+    /// See-through is on by default since 2.4.1. Without this in the file, the
+    /// crosshairs are older and get it once.
+    #[serde(default)]
+    pub fade_given: bool,
     pub hotkeys: Hotkeys,
     pub profiles: Vec<Profile>,
     pub loadouts: Vec<Loadout>,
@@ -568,6 +572,7 @@ impl Default for Config {
             preview_color: 0,
             preview_split: false,
             change_together: false,
+            fade_given: true,
             hotkeys: Hotkeys::default(),
             profiles: default_profiles(),
             loadouts: Vec::new(),
@@ -626,8 +631,23 @@ impl Config {
             }),
             Err(_) => Config::default(),
         };
+        cfg.give_fade();
         cfg.sanitize();
         cfg
+    }
+
+    /// Turns see-through on for crosshairs from before it was the default.
+    /// Only once, so turning it off stays off.
+    fn give_fade(&mut self) {
+        if std::mem::replace(&mut self.fade_given, true) {
+            return;
+        }
+        for p in &mut self.profiles {
+            p.fade = true;
+            if !p.fade_key.is_set() {
+                p.fade_key = Hotkey::just("Mouse2");
+            }
+        }
     }
 
     pub fn sanitize(&mut self) {
@@ -895,6 +915,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn older_crosshairs_get_see_through_once() {
+        let mut c: Config = toml::from_str("[[profiles]]\nname = \"Old\"\nfade = false").unwrap();
+        c.give_fade();
+        assert!(c.profiles[0].fade && c.profiles[0].fade_key == Hotkey::just("Mouse2"));
+        c.profiles[0].fade = false;
+        let mut again: Config = toml::from_str(&toml::to_string(&c).unwrap()).unwrap();
+        again.give_fade();
+        assert!(!again.profiles[0].fade, "turned off stays off");
+    }
+
+    #[test]
     fn share_code_round_trip() {
         let mut p = presets()[3].clone();
         p.games.push("game.exe".into());
@@ -916,7 +947,7 @@ mod tests {
         let mut c = Config::default();
         c.profiles[1].games.push("secret.exe".into());
         c.profiles[1].image_path = "C:/Users/me/x.png".into();
-        c.profiles[4].fade = true;
+        c.profiles[4].fade_to = 0.75;
         c.sanitize();
         let slots = vec![Slot { crosshair: c.profiles[4].id, key: Hotkey::just("1") }, Slot { crosshair: c.profiles[1].id, key: Hotkey::just("Mouse4") }];
         c.loadouts.push(Loadout { name: "Fortnite".into(), everywhere: true, games: vec!["fn.exe".into()], slots });
@@ -941,7 +972,7 @@ mod tests {
         other.sanitize();
         other.adopt(import_loadout(&code).unwrap(), true);
         assert_eq!((other.profiles.len(), names(&other, 0)), (6, vec!["Brackets", "Dot"]));
-        assert!(other.loadouts[0].everywhere && other.profiles[4..].iter().any(|p| p.fade));
+        assert!(other.loadouts[0].everywhere && other.profiles[4..].iter().any(|p| p.fade_to == 0.75));
         assert_eq!(other.loadouts[0].slots[1].key, Hotkey::just("Mouse4"));
 
         // A second time: the same crosshairs are used again.
