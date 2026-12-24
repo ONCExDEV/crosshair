@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.4.1
+
+### Changed
+- **See-through while you aim is on by default**, with the right mouse button. Crosshairs you already have get it once too. Another button, how much stays visible, or off: it's in the Color tab.
+- "What's new" also shows see-through.
+
 ## 2.4.0
 
 ### New
