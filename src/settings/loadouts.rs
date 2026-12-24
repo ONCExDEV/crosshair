@@ -675,7 +675,7 @@ impl App {
                 ui.add(egui::Image::new((self.logo.id(), vec2(44.0, 44.0))));
                 ui.vertical(|ui| {
                     ui.label(RichText::new(format!("New in {APP_NAME}")).font(bold(22.0)).color(TEXT));
-                    ui.label(RichText::new("Two things to try today.").color(MUTED));
+                    ui.label(RichText::new("Three things to try today.").color(MUTED));
                 });
             });
             ui.add_space(12.0);
@@ -695,6 +695,12 @@ impl App {
                     p.rect(Rect::from_center_size(x - vec2(0.0, 19.0), vec2(24.0, 22.0)), 5.0, CARD_HI, Stroke::new(1.0_f32, MUTED));
                     p.text(x - vec2(0.0, 19.0), Align2::CENTER_CENTER, i + 1, bold(13.0), TEXT);
                 }
+            });
+            ui.add_space(10.0);
+            news_item(ui, "See-through while you aim", "Hold your right mouse button and the crosshair fades, so you can see your target. This is now on by itself. Choose another button, how much stays visible, or turn it off in the Color tab.", |p, c| {
+                draw_part_icon(p, c - vec2(30.0, 0.0), Part::Cross, ACCENT);
+                p.text(c, Align2::CENTER_CENTER, "→", bold(18.0), MUTED);
+                draw_part_icon(p, c + vec2(30.0, 0.0), Part::Cross, ACCENT.gamma_multiply(0.25));
             });
             ui.add_space(14.0);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
