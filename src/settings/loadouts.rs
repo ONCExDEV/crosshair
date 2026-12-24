@@ -33,7 +33,7 @@ const STARTERS: [(&str, &[&str]); 5] = [
 ];
 
 /// Size of a button in a loadout.
-const TILE: egui::Vec2 = vec2(176.0, 188.0);
+const TILE: egui::Vec2 = vec2(176.0, 202.0);
 /// Behind the pictures of crosshairs.
 const PICTURE: Color32 = Color32::from_rgb(12, 13, 16);
 
@@ -562,7 +562,7 @@ impl App {
                     ui.spacing_mut().item_spacing.y = 7.0;
                     let w = TILE.x - 18.0;
                     let color = if s.key.is_set() { TEXT } else { WARN };
-                    let key = egui::Button::new(RichText::new(button_text(&s.key)).font(bold(13.5)).color(color)).fill(CARD_HI).rounding(8.0).min_size(vec2(w, 30.0)).truncate();
+                    let key = egui::Button::new(RichText::new(button_text(&s.key).replace("Mouse side", "Side")).font(bold(13.5)).color(color)).fill(CARD_HI).rounding(8.0).min_size(vec2(w, 30.0)).truncate();
                     if ui.add(key).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Click, then press the new key or mouse button").clicked() {
                         record = Some(For::Slot(li, i));
                     }

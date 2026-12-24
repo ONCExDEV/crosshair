@@ -35,6 +35,8 @@ impl Robot {
         // computer picks up the drawing of another test halfway.
         app.last_poll = Instant::now() + Duration::from_secs(24 * 3600);
         app.modal = Modal::None;
+        // The real shortcuts on this computer can add a banner.
+        app.shortcuts = Default::default();
         let mut r = Self { ctx, app, time: 1.0, mods: Modifiers::NONE, copied: String::new() };
         r.frames(3);
         r
@@ -620,7 +622,7 @@ impl Robot {
     }
 
     fn click_nth(&mut self, text: &str, n: usize) {
-        let p = self.find(text).get(n).copied().unwrap_or_else(|| panic!("\"{text}\" is not in the window"));
+        let p = self.find(text).get(n).copied().unwrap_or_else(|| panic!("\"{text}\" is not in the window, but this is: {:?}", self.texts()));
         self.step(0.6, vec![Event::PointerMoved(p)]);
         self.step(0.02, vec![self.button(p, true)]);
         self.step(0.02, vec![self.button(p, false)]);
@@ -649,6 +651,22 @@ impl Robot {
         out.shapes.iter().for_each(|s| walk(&s.shape, s.clip_rect, text, &mut found));
         found.sort_by(|a, b| a.y.total_cmp(&b.y));
         found
+    }
+
+    /// Everything that can be read, for when a test fails.
+    fn texts(&mut self) -> Vec<String> {
+        fn walk(s: &egui::Shape, out: &mut Vec<String>) {
+            match s {
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
+                egui::Shape::Text(t) => out.push(t.galley.text().into()),
+                _ => {}
+            }
+        }
+        let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1160.0, 780.0))), time: Some(self.time), focused: true, ..Default::default() };
+        let ctx = self.ctx.clone();
+        let mut v = Vec::new();
+        ctx.run(input, |ctx| self.app.show(ctx)).shapes.iter().for_each(|s| walk(&s.shape, &mut v));
+        v
     }
 
     fn mouse(&mut self, button: PointerButton) {

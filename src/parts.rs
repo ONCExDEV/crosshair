@@ -149,6 +149,8 @@ pub fn separate(layers: &[Layer]) -> (Vec<Layer>, Vec<usize>) {
         let name = l.name.trim_end_matches(|c: char| c.is_ascii_digit() || c == ' ');
         for (k, o) in out[start..].iter_mut().enumerate() {
             o.name = format!("{name} {}", k + 1).trim().into();
+            // The way it is saved, so saving does not count as a change.
+            o.settle();
         }
     }
     (out, from)

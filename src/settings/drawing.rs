@@ -218,9 +218,13 @@ impl App {
                         on.iter().for_each(|i| doc[*i].transform(tf));
                     }
                 }
-                let first = doc[on[0]].clone();
+                // A bare line has no inside to fill.
+                let has_inside = |l: &Layer| l.path.iter().any(|c| c.nodes.len() > 2);
+                let first = on.iter().map(|i| &doc[*i]).find(|l| has_inside(l)).unwrap_or(&doc[on[0]]).clone();
                 let mut e = first.clone();
-                row(ui, "Drawn as", "", |ui| choice(ui, "drawn_as", &mut e.style, &[(Style::Line, "Lines"), (Style::Fill, "Filled"), (Style::Both, "Lines and filled")]));
+                if has_inside(&first) {
+                    row(ui, "Drawn as", "", |ui| choice(ui, "drawn_as", &mut e.style, &[(Style::Line, "Lines"), (Style::Fill, "Filled"), (Style::Both, "Lines and filled")]));
+                }
                 row(ui, "Round corners", "", |ui| {
                     measure(ui, &mut e.radius, 0.0..=30.0, " px");
                 });
@@ -229,7 +233,7 @@ impl App {
                 });
                 for i in &on {
                     let l = &mut doc[*i];
-                    if e.style != first.style {
+                    if e.style != first.style && has_inside(l) {
                         l.style = e.style;
                     }
                     if e.radius != first.radius {
@@ -240,7 +244,7 @@ impl App {
                     }
                 }
                 if !all {
-                    let mut show = !first.hidden;
+                    let mut show = !doc[on[0]].hidden;
                     row(ui, "Show it", "", |ui| {
                         if toggle(ui, &mut show) {
                             on.iter().for_each(|i| doc[*i].hidden = !show);

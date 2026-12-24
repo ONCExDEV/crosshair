@@ -1732,9 +1732,15 @@ impl App {
                     }
                 });
             });
-            if ui.checkbox(&mut self.cfg.change_together, RichText::new("Change matching parts together").size(13.0)).on_hover_text(TOGETHER_TIP).changed() {
-                *changed = true;
-            }
+            ui.horizontal(|ui| {
+                let on = &mut self.cfg.change_together;
+                *changed |= toggle(ui, on);
+                let text = egui::Label::new(RichText::new("Change matching parts together").size(13.0)).sense(Sense::click());
+                if ui.add(text).on_hover_text(TOGETHER_TIP).clicked() {
+                    *on = !*on;
+                    *changed = true;
+                }
+            });
             if doc.is_empty() {
                 hint(ui, "Nothing here yet. Pick a tool on the left and draw, or press + Shape.");
             }
