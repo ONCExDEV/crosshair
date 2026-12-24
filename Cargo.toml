@@ -1,6 +1,6 @@
 [package]
 name = "pinpoint"
-version = "2.4.0"
+version = "2.4.1"
 edition = "2021"
 description = "Pinpoint: a tiny, injection-free crosshair overlay for Windows, Linux and macOS"
 license = "Apache-2.0"
