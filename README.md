@@ -15,7 +15,7 @@ Tiny, free and open source. Pick a crosshair, make it yours, and it sits pixel-p
 [![Downloads](https://img.shields.io/badge/downloads-500%2B-F59E0B?style=flat-square)](https://github.com/ONCExDEV/crosshair/releases)
 ![Systems](https://img.shields.io/badge/Windows%20%7C%20Linux%20%7C%20macOS-3B82F6?style=flat-square)
 ![Size](https://img.shields.io/badge/size-~5%20MB-8B5CF6?style=flat-square)
-![License](https://img.shields.io/github/license/ONCExDEV/crosshair?style=flat-square&color=4ADE80)
+![License](https://img.shields.io/badge/license-Apache%202.0-4ADE80?style=flat-square)
 
 <br>
 
@@ -40,7 +40,7 @@ Your game must run in **Borderless** or **Windowed** mode. Windows warning on fi
 |---|---|
 | ⌨️ **Loadouts** | A crosshair per key or mouse button, in a set per game. See [Loadouts](#loadouts). |
 | 🔗 **Share a loadout** | One code with the buttons and all of its crosshairs. |
-| 👁️ **See-through while you aim** | Hold a button and the crosshair fades. You choose the button and how much. |
+| 👁️ **See-through while you aim** | Hold your right mouse button and the crosshair fades. On by default; you choose the button and how much. |
 
 ## What's new in 2.2
 
@@ -107,7 +107,7 @@ The **Update** button inside 1.x no longer works, because `crosshair.exe` is gon
 - ⌨️ **Shortcuts from anywhere.** Show/hide, next crosshair, move, open. Click a shortcut and press the new keys to change it.
 - 💾 **Backups.** Save all your crosshairs to one file and load them on another PC.
 - 🛡️ **No injection.** It only draws its own transparent window. See [Is it safe?](#is-it-safe)
-- 🪶 **Tiny and light.** About 2 MB of RAM and 0% CPU while you play. The window only uses memory while it is open.
+- 🪶 **Tiny and light.** About 2 MB of RAM and hardly any CPU while you play. The window only uses memory while it is open.
 
 ## Screenshots
 
@@ -241,7 +241,7 @@ The loadout turns on by itself when its game is in front and starts with its fir
 
 ### See-through while you aim
 
-Open the **Color** tab of a crosshair and turn on **See-through while you press a button**. Click the button to record another one, and choose how much stays visible. **Press to switch** is for games where you press once to aim.
+Hold your right mouse button and the crosshair fades. This is on by default. In the **Color** tab of a crosshair, under **See-through while you press a button**, you can record another button, choose how much stays visible, or turn it off. **Press to switch** is for games where you press once to aim.
 
 ### Codes
 
@@ -285,7 +285,7 @@ Your crosshairs are stored in `%APPDATA%\Pinpoint\config.toml` (Linux: `~/.confi
 <details>
 <summary><b>How it works</b></summary>
 
-- The crosshair is drawn once into a small bitmap and shown in a layered, click-through, topmost window with per-pixel alpha. There is no render loop, so the app sleeps until something happens.
+- The crosshair is drawn once into a small bitmap and shown in a layered, click-through, topmost window with per-pixel alpha. There is no render loop, so the app sleeps until something happens. It only wakes briefly to check your see-through and loadout buttons.
 - It is a single exe. Opening the window starts the same exe again with `--settings` as a separate process, so the UI only uses memory while it is open. It talks to the overlay through the config file and a window message.
 - The window is drawn with [egui](https://github.com/emilk/egui). The overlay uses only the system's own API (Win32, X11 or AppKit) and a small software renderer ([tiny-skia](https://github.com/RazrFalcon/tiny-skia)). The logo and icons are drawn in code by the same renderer.
 - Game detection uses a process snapshot (`CreateToolhelp32Snapshot`) to map the foreground window to a program name. It never opens the game process.
